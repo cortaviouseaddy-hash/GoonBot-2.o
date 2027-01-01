@@ -11,6 +11,7 @@
 # - Reminders at T-2h, T-30m, and start; survey DM 3h after start
 
 import os
+import io
 import asyncio
 import json
 import re
@@ -25,6 +26,7 @@ from discord.ext import commands
 
 from env_safety import get_token, load_dotenv_file
 from tikfinity_live import start_tikfinity_monitor
+from activity_media import find_activity_image, make_activity_card, is_managed_activity_attachment
 
 try:
     from zoneinfo import ZoneInfo  # Python 3.9+
@@ -685,6 +687,9 @@ async def _send_to_channel_id(
         try: print("_send_to_channel_id error:", channel_id, e)
         except Exception: pass
         return None
+    finally:
+        if file:
+            file.close()
 
 def _can_send_in_channel(guild: Optional[discord.Guild], channel: object) -> bool:
     try:
@@ -975,7 +980,15 @@ async def _reply_queue_confirmation_embed(
     embed.add_field(name="Activity", value=activity, inline=True)
     embed.add_field(name="Status", value=status, inline=True)
     embed.set_footer(text=HELP_REMINDER_FOOTER)
-    await message.reply(embed=embed, mention_author=False)
+    embed, file = _apply_activity_image(embed, activity)
+    try:
+        if file:
+            await message.reply(embed=embed, file=file, mention_author=False)
+        else:
+            await message.reply(embed=embed, mention_author=False)
+    finally:
+        if file:
+            file.close()
 
 async def _join_queue_from_help_confirmation(message: discord.Message, activity: str) -> None:
     member = message.author if isinstance(message.author, discord.Member) else None
@@ -1215,48 +1228,54 @@ def _chat_help_reply(message_text: str, *, direct_bot_question: bool = False) ->
     return None, None
 
 def _find_activity_image(activity: str) -> Optional[str]:
-    aset = os.path.join(os.path.dirname(__file__), "assets")
-    if not os.path.isdir(aset):
-        return None
-    activity_key = ''.join(ch.lower() for ch in (activity or "") if ch.isalnum() or ch.isspace()).strip()
-    if not activity_key:
-        return None
-    tokens = [t for t in activity_key.split() if t]
-    best = None
-    best_score = 0
-    for root, _, files in os.walk(aset):
-        for fn in files:
-            name = os.path.splitext(fn)[0].lower()
-            score = sum(1 for t in tokens if t in name)
-            if score > best_score:
-                best_score = score
-                best = os.path.join(root, fn)
-    return best if best_score > 0 else None
+    img = find_activity_image(activity)
+    return str(img) if img else None
 
-def _apply_activity_image(embed: discord.Embed, activity: str) -> Tuple[discord.Embed, Optional[discord.File]]:
-    # Known fallbacks for newer activities that may not exist in assets yet
-    # Map canonicalized activity names -> local asset path (temporary placeholder)
-    FALLBACK_LOCAL_IMAGES = {
-        "desert perpetual": os.path.join(os.path.dirname(__file__), "assets", "raids", "Desert_Perpetual.jpeg"),
-    }
 
-    img = _find_activity_image(activity)
+def _apply_activity_image(embed: discord.Embed, activity: str, *, encounter: Optional[str] = None) -> Tuple[discord.Embed, Optional[discord.File]]:
+    """Apply the exact local image or an original labeled fallback card."""
     file = None
-    if not img:
-        # Try a simple alias-based fallback (temporary until a proper asset is added)
-        key = ''.join(ch.lower() for ch in (activity or "") if ch.isalnum() or ch.isspace()).strip()
-        img = FALLBACK_LOCAL_IMAGES.get(key)
-        if img and not os.path.isfile(img):
-            img = None
-
-    if img:
-        try:
-            filename = os.path.basename(img)
-            file = discord.File(img, filename=filename)
-            embed.set_image(url=f"attachment://{filename}")
-        except Exception:
-            file = None
+    try:
+        img = find_activity_image(activity, encounter)
+        if img:
+            file = discord.File(str(img), filename=img.name)
+        else:
+            filename, payload = make_activity_card(activity, _category_for_activity(activity) or "")
+            file = discord.File(io.BytesIO(payload), filename=filename)
+        embed.set_image(url=f"attachment://{file.filename}")
+    except Exception as e:
+        if file:
+            file.close()
+        print("Activity image failed:", e)
+        embed.remove_image()
+        return embed, None
     return embed, file
+
+
+async def _send_activity_embed(channel_id: int, activity: str, embed: discord.Embed, **kwargs):
+    embed, file = _apply_activity_image(embed, activity)
+    return await _send_to_channel_id(channel_id, embed=embed, file=file, **kwargs)
+
+
+async def _edit_activity_embed(message: discord.Message, embed: discord.Embed, file: Optional[discord.File], **kwargs):
+    """Keep the uploaded attachment valid across edits; upload on a missing attachment.
+
+    Discord-hosted attachment URLs can expire and are invalidated by deleting the
+    backing attachment. Reuse the exact filename on the same message, rather than
+    persisting its CDN URL. Reposts get their own fresh upload.
+    """
+    try:
+        if file:
+            existing = list(message.attachments or [])
+            if any(att.filename == file.filename for att in existing):
+                return await message.edit(embed=embed, **kwargs)
+            retained = [att for att in existing if not is_managed_activity_attachment(att.filename)]
+            return await message.edit(embed=embed, attachments=[*retained, file], **kwargs)
+        return await message.edit(embed=embed, **kwargs)
+    finally:
+        if file:
+            file.close()
+
 
 # ---------------------------
 # Event list + logging helpers
@@ -2748,22 +2767,10 @@ async def _render_event_embed(guild: Optional[discord.Guild], activity: str, dat
     if is_user_event and desc:
         embed.add_field(name="Notes", value=desc, inline=False)
 
-    # Preserve previously uploaded image if known (ignore attachment:// placeholders)
-    try:
-        img_url = data.get("image_url")
-        if img_url and not str(img_url).startswith("attachment://"):
-            embed.set_image(url=str(img_url))
-            return embed, None
-    except Exception:
-        pass
+    # Prefer a verified encounter-specific asset within this activity, then the
+    # parent raid/dungeon image. Never reference an old, detached CDN upload.
+    return _apply_activity_image(embed, activity, encounter=data.get("encounter"))  # type: ignore[arg-type]
 
-    # Prefer encounter/preset for image search if provided
-    search_text = str(data.get("encounter") or activity)
-    embed_with_img, attachment = _apply_activity_image(embed, search_text)
-    # If we produced a local file attachment, prefer to not send it as an external upload.
-    # We'll set the image via attachment first, then immediately capture Discord's CDN URL and
-    # re-render without an attachment (handled by callers).
-    return embed_with_img, attachment
 
 def _format_title_when(ts: Optional[int], tz_name: Optional[str]) -> str:
     try:
@@ -2811,17 +2818,8 @@ async def _render_sherpa_only_embed(guild: Optional[discord.Guild], activity: st
     if s_backups:
         embed.add_field(name=f"Backup ({len(s_backups)})", value="\n".join(f"<@{int(x)}>" for x in s_backups), inline=False)
 
-    # Preserve previously uploaded image if known (ignore attachment:// placeholders)
-    try:
-        img_url = data.get("image_url")
-        if img_url and not str(img_url).startswith("attachment://"):
-            embed.set_image(url=str(img_url))
-            return embed, None
-    except Exception:
-        pass
-    embed_with_img, attachment = _apply_activity_image(embed, activity)
-    # Same behavior as event embed regarding avoiding duplicate uploads (handled by callers).
-    return embed_with_img, attachment
+    return _apply_activity_image(embed, activity)
+
 
 # ---------------------------
 # Lifecycle
@@ -4034,9 +4032,9 @@ async def _edit_check_activity_picker(interaction: discord.Interaction, category
     embed = _check_activity_list_embed(category)
     view = CheckActivityView(category, owner_id)
     if interaction.response.is_done():
-        await interaction.edit_original_response(embed=embed, view=view)
+        await interaction.edit_original_response(embed=embed, view=view, attachments=[])
     else:
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.response.edit_message(embed=embed, view=view, attachments=[])
 
 
 async def _edit_check_people_picker(
@@ -4048,12 +4046,13 @@ async def _edit_check_people_picker(
     if not interaction.response.is_done():
         await interaction.response.defer()
     await _prime_member_names(interaction.guild, list(QUEUES.get(activity) or []))
-    embed = _check_people_embed(interaction.guild, activity)
+    embed, file = _apply_activity_image(_check_people_embed(interaction.guild, activity), activity)
     view = CheckPeopleView(activity, owner_id, category, interaction.guild)
-    if interaction.response.is_done():
-        await interaction.edit_original_response(embed=embed, view=view)
-    else:
-        await interaction.response.edit_message(embed=embed, view=view)
+    try:
+        await interaction.edit_original_response(embed=embed, view=view, attachments=[file] if file else [])
+    finally:
+        if file:
+            file.close()
 
 
 class CheckCategoryView(discord.ui.View):
@@ -4213,7 +4212,7 @@ class CheckPeopleView(discord.ui.View):
             else:
                 await interaction.response.edit_message(
                     embed=_check_category_embed(),
-                    view=CheckCategoryView(self.owner_id),
+                    view=CheckCategoryView(self.owner_id), attachments=[],
                 )
 
         back.callback = _back  # type: ignore[method-assign]
@@ -4301,10 +4300,15 @@ async def check_cmd(
     if act:
         await interaction.response.defer(ephemeral=True)
         await _prime_member_names(guild, list(QUEUES.get(act) or []))
-        await interaction.edit_original_response(
-            embed=_check_people_embed(guild, act),
-            view=CheckPeopleView(act, interaction.user.id, category or _category_for_activity(act), guild),
-        )
+        embed, file = _apply_activity_image(_check_people_embed(guild, act), act)
+        try:
+            await interaction.edit_original_response(
+                embed=embed, attachments=[file] if file else [],
+                view=CheckPeopleView(act, interaction.user.id, category or _category_for_activity(act), guild),
+            )
+        finally:
+            if file:
+                file.close()
         return
 
     if category in _ACTIVITY_CATEGORY_KEYS:
@@ -4655,7 +4659,7 @@ async def _list_post_sherpa_and_community_announcements(
             if sherpa_url:
                 gen_embed.add_field(name="Sherpa Signup", value=f"[Tap here to claim]({sherpa_url})", inline=False)
             gen_embed.add_field(name="List", value=f"[Jump to list]({list_url})", inline=False)
-            msg = await _send_to_channel_id(int(GENERAL_SHERPA_CHANNEL_ID), content=ping_text, embed=gen_embed)
+            msg = await _send_activity_embed(int(GENERAL_SHERPA_CHANNEL_ID), act, gen_embed, content=ping_text)
             lines.append(
                 f"Sherpa announcement: {'Yes' if msg else 'Failed'} → <#{int(GENERAL_SHERPA_CHANNEL_ID)}>"
             )
@@ -4864,13 +4868,6 @@ async def _render_list_embed(guild: Optional[discord.Guild], data: Dict[str, obj
     if status == "active":
         embed.set_footer(text=f"React {LIST_JOIN_EMOJI} to join • Next = full group • Grab 1 = fill-in • Host only")
 
-    try:
-        img_url = data.get("image_url")
-        if img_url and not str(img_url).startswith("attachment://"):
-            embed.set_image(url=str(img_url))
-            return embed, None
-    except Exception:
-        pass
     return _apply_activity_image(embed, activity)
 
 def _list_session_data(session_id: str) -> Optional[Dict[str, object]]:
@@ -4911,10 +4908,10 @@ async def _update_list_control_message(guild: Optional[discord.Guild], session_i
         msg = await channel.fetch_message(int(mid))
     except Exception:
         return
-    embed, _ = await _render_list_embed(guild, data)
+    embed, file = await _render_list_embed(guild, data)
     view = None if str(data.get("status")) == "done" else ListControlView(session_id=str(session_id))
     try:
-        await msg.edit(embed=embed, view=view)
+        await _edit_activity_embed(msg, embed, file, view=view)
     except Exception:
         pass
 
@@ -4933,16 +4930,6 @@ async def _repost_list_to_bottom(guild: Optional[discord.Guild], session_id: str
             return None
         embed, f = await _render_list_embed(guild, data)
         view = ListControlView(session_id=str(session_id))
-        if old_mid:
-            try:
-                old_msg = await channel.fetch_message(int(old_mid))
-                try:
-                    await old_msg.delete()
-                except Exception:
-                    pass
-            except Exception:
-                pass
-            LIST_RUNS_MSG_TO_SESSION.pop(int(old_mid), None)
         try:
             if f:
                 new_msg = await channel.send(embed=embed, file=f, view=view)
@@ -4950,21 +4937,24 @@ async def _repost_list_to_bottom(guild: Optional[discord.Guild], session_id: str
                 new_msg = await channel.send(embed=embed, view=view)
         except Exception:
             return None
+        finally:
+            if f:
+                f.close()
+        # Never delete the working old control post before its replacement exists.
+        if old_mid:
+            try:
+                old_msg = await channel.fetch_message(int(old_mid))
+                await old_msg.delete()
+            except Exception:
+                pass
+            LIST_RUNS_MSG_TO_SESSION.pop(int(old_mid), None)
         await _list_add_join_reaction(new_msg)
         new_mid = int(new_msg.id)
         data["control_message_id"] = new_mid
         LIST_RUNS_MSG_TO_SESSION[new_mid] = str(session_id)
         _register_list_views(str(session_id))
         await persist_list_sessions()
-        try:
-            if new_msg.embeds and new_msg.embeds[0].image and new_msg.embeds[0].image.url:
-                url = str(new_msg.embeds[0].image.url)
-                if not url.startswith("attachment://"):
-                    data["image_url"] = url
-                    embed_cdn, _ = await _render_list_embed(guild, data)
-                    await new_msg.edit(embed=embed_cdn, view=view, attachments=[])
-        except Exception:
-            pass
+
         return new_mid
     finally:
         LIST_REPOST_IN_PROGRESS.discard(channel_id)
@@ -5272,7 +5262,6 @@ class ListControlView(discord.ui.View):
             guild = interaction.guild or (
                 bot.get_guild(int(data.get("guild_id"))) if data.get("guild_id") else None  # type: ignore[arg-type]
             )
-            embed, _ = await _render_list_embed(guild, data)
             await interaction.response.defer(ephemeral=True)
             updated = False
             mid = _list_control_message_id(data)
@@ -5280,13 +5269,15 @@ class ListControlView(discord.ui.View):
                 try:
                     channel = guild.get_channel(channel_id) or await guild.fetch_channel(channel_id)
                     msg = await channel.fetch_message(int(mid))
-                    await msg.edit(embed=embed, view=None)
+                    embed, file = await _render_list_embed(guild, data)
+                    await _edit_activity_embed(msg, embed, file, view=None)
                     updated = True
                 except Exception as e:
                     print("list done control message edit failed:", e)
             if not updated and interaction.message:
                 try:
-                    await interaction.message.edit(embed=embed, view=None)
+                    embed, file = await _render_list_embed(guild, data)
+                    await _edit_activity_embed(interaction.message, embed, file, view=None)
                     updated = True
                 except Exception as e:
                     print("list done interaction.message edit failed:", e)
@@ -5568,52 +5559,11 @@ async def _update_schedule_message(guild: discord.Guild, message_id: int):
     try:
         ch = bot.get_channel(ch_id) or await bot.fetch_channel(ch_id)
         msg = await ch.fetch_message(int(message_id))
-        # If we have not yet persisted a CDN image URL, or the stored URL is an
-        # attachment placeholder, try to capture a CDN URL from the existing
-        # message (either the embed's image URL if it's already a CDN, or from
-        # an image attachment on the message).
-        if (not data.get("image_url")) or str(data.get("image_url")).startswith("attachment://"):
-            try:
-                existing_cdn: Optional[str] = None
-                # Prefer the embed image URL if it is already a CDN link
-                if msg.embeds and msg.embeds[0].image and msg.embeds[0].image.url:
-                    url = str(msg.embeds[0].image.url)
-                    if not url.startswith("attachment://"):
-                        existing_cdn = url
-                # Otherwise, fall back to an image attachment URL if present
-                if not existing_cdn:
-                    for att in (msg.attachments or []):
-                        try:
-                            ctype = (getattr(att, "content_type", None) or "").lower()
-                            filename = str(getattr(att, "filename", "") or "")
-                            ext = os.path.splitext(filename)[1].lower()
-                            is_image = (
-                                (ctype.startswith("image"))
-                                or bool(getattr(att, "height", None))
-                                or ext in (".png", ".jpg", ".jpeg", ".gif", ".webp")
-                            )
-                        except Exception:
-                            is_image = False
-                        if is_image:
-                            existing_cdn = att.url
-                            break
-                if existing_cdn:
-                    data["image_url"] = existing_cdn
-            except Exception:
-                pass
         if str(data.get("type")) == "sherpa_only":
-            embed, _ = await _render_sherpa_only_embed(guild, str(data["activity"]), data)  # type: ignore
+            embed, file = await _render_sherpa_only_embed(guild, str(data["activity"]), data)
         else:
-            embed, _ = await _render_event_embed(guild, str(data["activity"]), data)  # type: ignore
-        # Only remove attachments if we have a persisted CDN image URL to use.
-        # Otherwise, preserve existing attachments so the embed image doesn't disappear.
-        try:
-            if data.get("image_url") and not str(data.get("image_url")).startswith("attachment://"):
-                await msg.edit(embed=embed, attachments=[])
-            else:
-                await msg.edit(embed=embed)
-        except Exception:
-            await msg.edit(embed=embed)
+            embed, file = await _render_event_embed(guild, str(data["activity"]), data)
+        await _edit_activity_embed(msg, embed, file)
     except Exception as e:
         print("Failed to update schedule msg:", e)
 
@@ -5809,27 +5759,7 @@ async def on_message_delete(message: discord.Message):
                     await new_msg.add_reaction(emoji)
                 except Exception:
                     pass
-        # Persist rehosted image URL if present on restored embed and convert to embed-only image
-        try:
-            if new_msg.embeds and new_msg.embeds[0].image and new_msg.embeds[0].image.url:
-                url = str(new_msg.embeds[0].image.url)
-                if not url.startswith("attachment://"):
-                    data["image_url"] = url
-                    # Re-render without file attachment to avoid duplicate upload preview
-                    if str(data.get("type")) == "sherpa_only":
-                        restored_embed, _ = await _render_sherpa_only_embed(guild, str(data.get("activity", "Event")), data)
-                    else:
-                        restored_embed, _ = await _render_event_embed(guild, str(data.get("activity", "Event")), data)
-                    try:
-                        await new_msg.edit(embed=restored_embed, attachments=[])
-                    except Exception:
-                        # Fallback without explicit attachments param if unsupported
-                        try:
-                            await new_msg.edit(embed=restored_embed)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+
         # Update schedule mapping to include the new message id while preserving the old for DM callbacks
         new_mid = int(new_msg.id)
         SCHEDULES[new_mid] = data
@@ -5859,13 +5789,8 @@ async def on_message_delete(message: discord.Message):
                                 new_emb.add_field(name=field.name, value=field.value, inline=field.inline)
                         if not main_event_updated:
                             new_emb.add_field(name="Main Event", value=f"[Jump to event]({new_msg.jump_url})", inline=False)
-                        # Preserve image if any
-                        try:
-                            if src.image and src.image.url:
-                                new_emb.set_image(url=src.image.url)
-                        except Exception:
-                            pass
-                        await amsg.edit(embed=new_emb)
+                        new_emb, file = _apply_activity_image(new_emb, str(data["activity"]))
+                        await _edit_activity_embed(amsg, new_emb, file)
         except Exception:
             pass
     except Exception:
@@ -6058,24 +5983,7 @@ async def schedule_cmd(
             except Exception: pass
 
         mid = ev_msg.id
-        # Persist image URL if Discord re-hosted the attachment and immediately convert to embed-only image
-        try:
-            if ev_msg.embeds and ev_msg.embeds[0].image and ev_msg.embeds[0].image.url:
-                url = str(ev_msg.embeds[0].image.url)
-                # Only persist a proper CDN URL, never an attachment placeholder
-                if not url.startswith("attachment://"):
-                    data["image_url"] = url
-                    # Re-render embed with CDN URL and remove attachment to avoid duplicate file upload preview
-                    embed_cdn, _ = await _render_event_embed(guild, act, data)
-                    try:
-                        await ev_msg.edit(embed=embed_cdn, attachments=[])
-                    except Exception:
-                        try:
-                            await ev_msg.edit(embed=embed_cdn)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+
         SCHEDULES[mid] = data
         # Auto-mark queue users who were placed as participants by /schedule
         # only after the event exists.
@@ -6083,7 +5991,7 @@ async def schedule_cmd(
             await _mark_queue_participants_checked(act, players_final)
         except Exception:
             pass
-        # Immediately re-render using the CDN image URL and remove attachments to avoid duplicate image card
+        # Refresh roster while retaining the uploaded artwork
         try:
             if guild:
                 await _update_schedule_message(guild, int(mid))
@@ -6118,7 +6026,7 @@ async def schedule_cmd(
                 except Exception:
                     pass
 
-                alert = await _send_to_channel_id(int(RAID_SIGN_UP_CHANNEL_ID), embed=sherpa_embed)
+                alert = await _send_activity_embed(int(RAID_SIGN_UP_CHANNEL_ID), act, sherpa_embed)
                 if alert:
                     SCHEDULES[mid]["sherpa_alert_channel_id"] = str(alert.channel.id)
                     SCHEDULES[mid]["sherpa_alert_message_id"] = str(alert.id)
@@ -6158,7 +6066,7 @@ async def schedule_cmd(
                     sherpa_embed.add_field(name="Main Event", value=f"[Jump to event]({ev_msg.jump_url})", inline=False)
                 except Exception:
                     pass
-                alert = await _send_to_channel_id(int(channel_id), embed=sherpa_embed)
+                alert = await _send_activity_embed(int(channel_id), act, sherpa_embed)
                 if alert:
                     try: await alert.add_reaction("✅")
                     except Exception: pass
@@ -6198,7 +6106,7 @@ async def schedule_cmd(
                         gen_embed.add_field(name="Main Event", value=f"[Jump to event]({ev_msg.jump_url})", inline=False)
                 except Exception:
                     pass
-                msg = await _send_to_channel_id(int(GENERAL_SHERPA_CHANNEL_ID), content=ping_text, embed=gen_embed)
+                msg = await _send_activity_embed(int(GENERAL_SHERPA_CHANNEL_ID), act, gen_embed, content=ping_text)
                 if msg:
                     posted_general_announce = True
             except Exception as e:
@@ -6224,7 +6132,7 @@ async def schedule_cmd(
                         gen_embed.add_field(name="Main Event", value=f"[Jump to event]({ev_msg.jump_url})", inline=False)
                 except Exception:
                     pass
-                msg = await _send_to_channel_id(int(GENERAL_CHANNEL_ID), content=ping_text, embed=gen_embed)
+                msg = await _send_activity_embed(int(GENERAL_CHANNEL_ID), act, gen_embed, content=ping_text)
                 if msg:
                     posted_general_announce = True
                     general_announce_fallback = int(GENERAL_CHANNEL_ID)
@@ -6450,8 +6358,8 @@ async def list_cmd(
                         ch = guild.get_channel(channel_id) or await guild.fetch_channel(channel_id)
                         if ch:
                             msg = await ch.fetch_message(int(old_mid))
-                            emb, _ = await _render_list_embed(guild, old)
-                            await msg.edit(embed=emb, view=None)
+                            emb, file = await _render_list_embed(guild, old)
+                            await _edit_activity_embed(msg, emb, file, view=None)
                     except Exception:
                         pass
                 await persist_list_sessions()
@@ -6512,15 +6420,6 @@ async def list_cmd(
         _register_list_views(session_id)
         await _list_add_join_reaction(ctrl_msg)
 
-        try:
-            if ctrl_msg.embeds and ctrl_msg.embeds[0].image and ctrl_msg.embeds[0].image.url:
-                url = str(ctrl_msg.embeds[0].image.url)
-                if not url.startswith("attachment://"):
-                    data["image_url"] = url
-                    embed_cdn, _ = await _render_list_embed(guild, data)
-                    await ctrl_msg.edit(embed=embed_cdn, view=view, attachments=[])
-        except Exception:
-            pass
 
         await persist_list_sessions()
 
@@ -6541,7 +6440,7 @@ async def list_cmd(
                 sherpa_embed.add_field(name="When", value=when_text, inline=True)
                 sherpa_embed.add_field(name="Sherpas Needed / Group", value=str(sherpa_slots), inline=True)
                 sherpa_embed.add_field(name="List Control", value=f"[Jump to list]({ctrl_msg.jump_url})", inline=False)
-                alert = await _send_to_channel_id(int(RAID_SIGN_UP_CHANNEL_ID), embed=sherpa_embed)
+                alert = await _send_activity_embed(int(RAID_SIGN_UP_CHANNEL_ID), act, sherpa_embed)
                 if alert:
                     sherpa_alert_msg = alert
                     data["sherpa_alert_message_id"] = str(alert.id)
@@ -6730,23 +6629,6 @@ async def event_cmd(
     mid = ev_msg.id
     SCHEDULES[mid] = data
 
-    # Try to persist a CDN-hosted image URL immediately so subsequent edits don't drop the image
-    try:
-        if ev_msg.embeds and ev_msg.embeds[0].image and ev_msg.embeds[0].image.url:
-            url = str(ev_msg.embeds[0].image.url)
-            if not url.startswith("attachment://"):
-                data["image_url"] = url
-                # Re-render without attachment to avoid duplicate preview card
-                embed_cdn, _ = await _render_event_embed(guild, act, data)
-                try:
-                    await ev_msg.edit(embed=embed_cdn, attachments=[])
-                except Exception:
-                    try:
-                        await ev_msg.edit(embed=embed_cdn)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
 
     # LFG announcement
     try:
@@ -7292,24 +7174,9 @@ async def event_sherpa_cmd(
         except Exception:
             pass
 
-    # Persist image URL if Discord re-hosted the attachment and convert to embed-only image
-    try:
-        if msg.embeds and msg.embeds[0].image and msg.embeds[0].image.url:
-            url = str(msg.embeds[0].image.url)
-            if not url.startswith("attachment://"):
-                data["image_url"] = url
-                embed_cdn, _ = await _render_sherpa_only_embed(guild, act, data)
-                try:
-                    await msg.edit(embed=embed_cdn, attachments=[])
-                except Exception:
-                    try:
-                        await msg.edit(embed=embed_cdn)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
+
     SCHEDULES[int(msg.id)] = data
-    # Re-render to force embed to use CDN-hosted image and strip attachment file
+    # Refresh roster while preserving its image attachment
     try:
         await _update_schedule_message(guild, int(msg.id))
     except Exception:
@@ -7344,7 +7211,7 @@ async def event_sherpa_cmd(
                 ).strip(),
                 color=_activity_color(act),
             )
-            await _send_to_channel_id(int(GENERAL_SHERPA_CHANNEL_ID), content=ping_text, embed=emb)
+            await _send_activity_embed(int(GENERAL_SHERPA_CHANNEL_ID), act, emb, content=ping_text)
             announce_ok = True
         except Exception:
             announce_ok = False
@@ -7675,7 +7542,7 @@ async def build_cmd(
             if image.content_type and image.content_type.startswith("image/"):
                 file_to_send = await image.to_file()
                 # Set the image in embed
-                embed.set_image(url=f"attachment://{image.filename}")
+                embed.set_image(url=f"attachment://{file_to_send.filename}")
             else:
                 await interaction.followup.send(
                     "The attached file is not a valid image. Please attach a PNG, JPG, or GIF.",
