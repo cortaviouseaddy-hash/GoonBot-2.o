@@ -1,1 +1,2 @@
 discord.py
+Pillow>=10.1,<14
