@@ -3015,14 +3015,14 @@ async def on_member_join(member: discord.Member):
 
 @bot.event
 async def on_message(message: discord.Message):
+    # Discord supplies webhook_id itself. Consume relay frames before BOTH the
+    # ordinary bot-message filter and finally/process_commands path.
+    if getattr(message, "webhook_id", None) is not None and relay_enabled():
+        live_relay = getattr(bot, "_tikfinity_relay", None)
+        if live_relay is not None:
+            await live_relay.handle(message)
+        return
     try:
-        # Discord supplies webhook_id itself. Process authenticated relay frames
-        # before the ordinary bot-message filter, never as user commands.
-        if getattr(message, "webhook_id", None) is not None and relay_enabled():
-            live_relay = getattr(bot, "_tikfinity_relay", None)
-            if live_relay is not None:
-                await live_relay.handle(message)
-            return
         channel_id = getattr(message.channel, "id", None)
         if channel_id and int(channel_id) not in LIST_REPOST_IN_PROGRESS:
             if _list_should_bump_embed(int(channel_id), message):
