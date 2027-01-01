@@ -1,5 +1,7 @@
 """Offline webhook authorization, relay handling and persistent room deduplication."""
 import asyncio
+import ast
+from pathlib import Path
 import json
 import tempfile
 import time
@@ -102,6 +104,23 @@ class TestRelay(unittest.IsolatedAsyncioTestCase):
         self.channel.send.side_effect = TimeoutError()
         self.assertFalse(await self.worker.handle(message()))
         self.assertFalse(await self.worker.handle(message()))
+        self.channel.send.assert_awaited_once()
+
+    async def test_main_on_message_dispatches_before_bot_filter(self):
+        # Compile only the real entry-point function; do not import main (which
+        # initializes the production bot, data paths and schedulers).
+        source = globals().get("MAIN_SOURCE")
+        if source is None:
+            source = Path(__file__).with_name("main.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        fn = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "on_message")
+        fn.decorator_list = []
+        scope = {"discord": relay.discord, "bot": NS(_tikfinity_relay=self.worker),
+                 "relay_enabled": lambda: True}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "main-on-message", "exec"), scope)
+        await scope["on_message"](message())
+        self.channel.send.assert_awaited_once()
+        await scope["on_message"](message(webhook=124))
         self.channel.send.assert_awaited_once()
 
     async def test_disk_state_survives_restart(self):
