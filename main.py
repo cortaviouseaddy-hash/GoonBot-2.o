@@ -507,12 +507,56 @@ async def _check_activity_autocomplete(interaction: discord.Interaction, current
     return _build_activity_choices(interaction, current, prefer_queued=True)
 
 
-def _member_check_label(guild: Optional[discord.Guild], uid: int, *, checked: bool, activity: Optional[str] = None) -> str:
-    name = str(uid)
+# Nicknames belong to a guild, so never share cached nicknames across servers.
+_MEMBER_NAME_CACHE: Dict[Tuple[int, int], Tuple[str, float]] = {}
+
+
+async def _get_guild_member(guild: Optional[discord.Guild], uid: int) -> Optional[discord.Member]:
+    if guild is None:
+        return None
+    try:
+        member = guild.get_member(int(uid))
+        return member or await guild.fetch_member(int(uid))
+    except (discord.HTTPException, ValueError, TypeError):
+        return None
+
+
+def _display_name(guild: Optional[discord.Guild], uid: int) -> str:
+    uid = int(uid)
+    member = guild.get_member(uid) if guild else None
+    if member:
+        return member.display_name or member.name
     if guild:
-        mem = guild.get_member(int(uid))
-        if mem:
-            name = mem.display_name or mem.name or name
+        cached = _MEMBER_NAME_CACHE.get((guild.id, uid))
+        if cached and cached[1] > asyncio.get_running_loop().time():
+            return cached[0]
+    user = bot.get_user(uid)
+    if user:
+        return user.display_name or user.name
+    return f"Unknown member (…{str(uid)[-4:]})"
+
+
+async def _prime_member_names(guild: Optional[discord.Guild], ids: List[int]) -> None:
+    """Bound remote lookups so autocomplete can meet Discord's 3-second deadline."""
+    if not guild:
+        return
+    now = asyncio.get_running_loop().time()
+    missing = [uid for uid in dict.fromkeys(int(x) for x in ids)
+               if guild.get_member(uid) is None and
+               _MEMBER_NAME_CACHE.get((guild.id, uid), ("", 0))[1] <= now][:25]
+    async def fetch(uid: int) -> None:
+        member = await _get_guild_member(guild, uid)
+        if member:
+            _MEMBER_NAME_CACHE[(guild.id, uid)] = (member.display_name or member.name, now + 300)
+    if missing:
+        try:
+            await asyncio.wait_for(asyncio.gather(*(fetch(uid) for uid in missing)), timeout=1.8)
+        except asyncio.TimeoutError:
+            pass
+
+
+def _member_check_label(guild: Optional[discord.Guild], uid: int, *, checked: bool, activity: Optional[str] = None) -> str:
+    name = _display_name(guild, uid)
     mark = "✅ " if checked else ""
     if activity:
         short = _normalize_activity_text(activity) or activity
@@ -535,6 +579,8 @@ async def _queue_user_autocomplete(interaction: discord.Interaction, current: st
     if activity_raw:
         act, _ = _resolve_activity(str(activity_raw))
 
+    candidates = list(QUEUES.get(act, [])) if act else [uid for q in QUEUES.values() for uid in q]
+    await _prime_member_names(guild, candidates)
     out: List[app_commands.Choice[str]] = []
     seen: Set[str] = set()
 
@@ -1010,7 +1056,6 @@ async def _join_queue_from_help_confirmation(message: discord.Message, activity:
     _ensure_checked(act).discard(uid)
     _ensure_catty(act).discard(uid)
     await persist_queues()
-    _append_queue_event("join", act, [uid])
     await persist_checked()
     await persist_catty()
     pos = q.index(uid) + 1
@@ -1350,6 +1395,8 @@ QUEUE_EVENTS_FILE = os.path.join(DATA_DIR, "queue_events.jsonl")
 QUEUE_BACKUP_DIR = os.path.join(DATA_DIR, "queue_backups")
 QUEUE_EMPTY_MARKER_FILE = os.path.join(DATA_DIR, "queues.empty")
 QUEUES_LOCK = asyncio.Lock()
+QUEUE_BOARD_LOCK = asyncio.Lock()
+QUEUE_RESET_TITLE = "Queue reset checkpoint"
 
 # Persistent storage for green-check marks on queue users
 CHECKED_FILE = os.path.join(DATA_DIR, "checked.json")
@@ -1506,7 +1553,10 @@ def _normalize_queue_state(raw: object) -> Dict[str, List[int]]:
                 seen: Set[int] = set()
                 ids: List[int] = []
                 for x in (v or []):
-                    uid = int(x)
+                    try:
+                        uid = int(x)
+                    except (TypeError, ValueError):
+                        continue
                     if uid not in seen:
                         seen.add(uid)
                         ids.append(uid)
@@ -1523,6 +1573,8 @@ def _read_queue_json_file(path: str) -> Tuple[Dict[str, List[int]], bool]:
             return {}, False
         with open(path, "r") as f:
             raw = json.load(f)
+        if not isinstance(raw, dict) or any(not isinstance(v, list) for v in raw.values()):
+            return {}, False
         return _normalize_queue_state(raw), True
     except Exception:
         return {}, False
@@ -1543,13 +1595,12 @@ def _set_queue_empty_marker(enabled: bool) -> None:
     except Exception:
         pass
 
-def _write_queue_backup(state: Dict[str, List[int]]) -> None:
-    if _queue_total(state) <= 0:
-        return
+def _write_queue_backup(state: Dict[str, List[int]], *, protected: bool = False) -> bool:
     try:
         _ensure_dir(QUEUE_BACKUP_DIR)
         stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
-        path = os.path.join(QUEUE_BACKUP_DIR, f"queues-{stamp}.json")
+        prefix = "preclear" if protected else "queues"
+        path = os.path.join(QUEUE_BACKUP_DIR, f"{prefix}-{stamp}.json")
         with open(path, "w") as f:
             json.dump({str(k): [int(x) for x in (v or [])] for k, v in state.items()}, f)
             try:
@@ -1572,11 +1623,10 @@ def _write_queue_backup(state: Dict[str, List[int]]) -> None:
                     pass
         except Exception:
             pass
+        return True
     except Exception as e:
-        try:
-            print("Queue backup failed:", e)
-        except Exception:
-            pass
+        print("Queue backup failed:", e)
+        return False
 
 def _read_latest_queue_backup() -> Dict[str, List[int]]:
     try:
@@ -1593,13 +1643,13 @@ def _read_latest_queue_backup() -> Dict[str, List[int]]:
         )
         for path in backups:
             state, ok = _read_queue_json_file(path)
-            if ok and _queue_total(state) > 0:
+            if ok:
                 return state
     except Exception:
         pass
     return {}
 
-def _append_queue_event(action: str, activity: Optional[str] = None, user_ids: Optional[List[int]] = None) -> None:
+def _append_queue_event(action: str, activity: Optional[str] = None, user_ids: Optional[List[int]] = None, *, snapshot: Optional[Dict[str, List[int]]] = None) -> bool:
     try:
         record = {
             "ts": int(datetime.utcnow().timestamp()),
@@ -1607,21 +1657,23 @@ def _append_queue_event(action: str, activity: Optional[str] = None, user_ids: O
             "activity": str(activity) if activity else None,
             "user_ids": [int(uid) for uid in (user_ids or [])],
         }
+        if snapshot is not None:
+            record["state"] = snapshot
         with open(QUEUE_EVENTS_FILE, "a") as f:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
             try:
                 f.flush(); os.fsync(f.fileno())
-            except Exception:
-                pass
+            except OSError:
+                raise
+        return True
     except Exception as e:
-        try:
-            print("Queue event log failed:", e)
-        except Exception:
-            pass
+        print("Queue event log failed:", e)
+        return False
 
-def _replay_queue_events() -> Tuple[Dict[str, List[int]], bool]:
+def _replay_queue_events(*, require_snapshot: bool = False) -> Tuple[Dict[str, List[int]], bool]:
     state: Dict[str, List[int]] = {}
     saw_event = False
+    saw_snapshot = False
     try:
         if not os.path.isfile(QUEUE_EVENTS_FILE):
             return {}, False
@@ -1633,7 +1685,10 @@ def _replay_queue_events() -> Tuple[Dict[str, List[int]], bool]:
                     act = str(evt.get("activity") or "") if evt.get("activity") else None
                     user_ids = [int(uid) for uid in (evt.get("user_ids") or [])]
                     saw_event = True
-                    if action in ("join", "add") and act:
+                    if action == "snapshot" and isinstance(evt.get("state"), dict):
+                        state = _normalize_queue_state(evt["state"])
+                        saw_snapshot = True
+                    elif action in ("join", "add") and act:
                         q = state.setdefault(act, [])
                         for uid in user_ids:
                             if uid not in q:
@@ -1655,35 +1710,41 @@ def _replay_queue_events() -> Tuple[Dict[str, List[int]], bool]:
                     continue
     except Exception:
         return {}, False
-    return state, saw_event
+    return state, saw_snapshot if require_snapshot else saw_event
 
 def _read_queues_from_disk() -> Dict[str, List[int]]:
-    # Prefer new data dir path; fall back to legacy file near this module.
+    # Even a valid empty file is authoritative. Never restore stale non-empty
+    # backups or journals simply because the current queue has zero members.
     state, ok = _read_queue_json_file(QUEUES_FILE)
-    if not ok:
-        legacy = os.path.join(os.path.dirname(__file__), "queues.json")
-        state, ok = _read_queue_json_file(legacy)
-    if ok and _queue_total(state) > 0:
+    # Modern journal snapshots are written before the main file. If a write was
+    # interrupted, the newer journal is authoritative (legacy partial logs are not).
+    try:
+        if not ok or os.path.getmtime(QUEUE_EVENTS_FILE) > os.path.getmtime(QUEUES_FILE):
+            journal, has_snapshot = _replay_queue_events(require_snapshot=True)
+            if has_snapshot:
+                return journal
+    except OSError:
+        pass
+    if ok:
         return state
     if _queue_empty_marker_exists():
-        return state if ok else {}
+        return {}
+    state, ok = _read_queue_json_file(os.path.join(os.path.dirname(__file__), "queues.json"))
+    if ok:
+        return state
     journal_state, saw_journal = _replay_queue_events()
     if saw_journal:
-        if _queue_total(journal_state) > 0:
-            try:
-                print("Recovered queues from event log")
-            except Exception:
-                pass
-            return journal_state
-        return state if ok else {}
-    backup_state = _read_latest_queue_backup()
-    if _queue_total(backup_state) > 0:
-        try:
-            print("Recovered queues from backup snapshot")
-        except Exception:
-            pass
-        return backup_state
-    return state if ok else {}
+        return journal_state
+    return _read_latest_queue_backup()
+
+
+def _has_authoritative_queue_state() -> bool:
+    # Only use Discord board fallback when local queue state is genuinely absent.
+    if _read_queue_json_file(QUEUES_FILE)[1] or _queue_empty_marker_exists():
+        return True
+    if _read_queue_json_file(os.path.join(os.path.dirname(__file__), "queues.json"))[1]:
+        return True
+    return _replay_queue_events()[1]
 
 def _merge_queue_states(existing: Dict[str, List[int]], incoming: Dict[str, List[int]]) -> Dict[str, List[int]]:
     merged: Dict[str, List[int]] = {}
@@ -1702,10 +1763,13 @@ def _merge_queue_states(existing: Dict[str, List[int]], incoming: Dict[str, List
         merged[str(act)] = ordered
     return merged
 
-def _write_queues_to_disk(state: Dict[str, List[int]]) -> None:
+def _write_queues_to_disk(state: Dict[str, List[int]]) -> bool:
     try:
         tmp_path = f"{QUEUES_FILE}.tmp"
         serializable = {str(k): [int(x) for x in (v or [])] for k, v in state.items()}
+        # Write ahead a full snapshot so recovery can survive a crash between writes.
+        if not _append_queue_event("snapshot", snapshot=serializable):
+            return False
         # Write atomically and fsync to reduce data loss on crashes
         with open(tmp_path, "w") as f:
             json.dump(serializable, f)
@@ -1724,13 +1788,12 @@ def _write_queues_to_disk(state: Dict[str, List[int]]) -> None:
                 os.close(dir_fd)
         except Exception:
             pass
+        return True
     except Exception as e:
-        try:
-            print("Queue write failed:", e)
-        except Exception:
-            pass
+        print("Queue write failed:", e)
+        return False
 
-async def persist_queues(*, allow_removals: bool = False) -> None:
+async def persist_queues(*, allow_removals: bool = False) -> bool:
     async with QUEUES_LOCK:
         state = {str(k): [int(x) for x in (v or [])] for k, v in QUEUES.items()}
         if not allow_removals:
@@ -1738,8 +1801,10 @@ async def persist_queues(*, allow_removals: bool = False) -> None:
             QUEUES.clear()
             for k, v in state.items():
                 QUEUES[k] = list(v)
-        _write_queues_to_disk(state)
-        _set_queue_empty_marker(bool(allow_removals and _queue_total(state) == 0))
+        if not _write_queues_to_disk(state):
+            return False
+        _set_queue_empty_marker(_queue_total(state) == 0)
+        return True
 
 async def load_queues() -> None:
     async with QUEUES_LOCK:
@@ -1822,11 +1887,26 @@ async def _recover_queues_from_queue_boards(
     recovered_checked: Dict[str, Set[int]] = {}
     recovered_catty: Dict[str, Set[int]] = {}
     seen_activities: Set[str] = set()
+    reset_activities: Set[str] = set()
     filter_norm = _normalize_activity_text(activity_filter) if activity_filter else ""
     try:
         async for msg in ch.history(limit=int(history_limit)):  # type: ignore[attr-defined]
+            # Ignore spoofed boards/checkpoints from ordinary members or webhooks.
+            if getattr(getattr(msg, "author", None), "id", None) != getattr(bot.user, "id", None):
+                continue
+            stop_history = False
             for embed in getattr(msg, "embeds", []) or []:
+                if getattr(embed, "title", None) == QUEUE_RESET_TITLE:
+                    scope = str(getattr(embed, "description", "") or "")
+                    if scope == "*":
+                        stop_history = True
+                        break
+                    if scope:
+                        reset_activities.add(scope)
+                    continue
                 activity, q, checked, catty = _parse_queue_board_embed(embed)
+                if activity in reset_activities:
+                    continue
                 if not activity:
                     continue
                 if filter_norm and filter_norm not in _normalize_activity_text(activity):
@@ -1866,6 +1946,8 @@ async def _recover_queues_from_queue_boards(
                 recovered[activity] = q
                 recovered_checked[activity] = checked
                 recovered_catty[activity] = catty
+            if stop_history:
+                break
     except Exception as e:
         try:
             print("Queue board recovery failed:", e)
@@ -2498,22 +2580,42 @@ def _split_csv_list(raw_value: str) -> List[str]:
 # Permissions
 # ---------------------------
 
+def _is_founder(interaction: discord.Interaction) -> bool:
+    if interaction.guild is None:
+        return False
+    try:
+        if FOUNDER_USER_ID and int(interaction.user.id) == int(FOUNDER_USER_ID):
+            return True
+    except (ValueError, TypeError):
+        pass
+    return isinstance(interaction.user, discord.Member) and any(
+        (r.name or "").strip().lower() == "founder" for r in interaction.user.roles
+    )
+
+
 def founder_only():
     async def predicate(interaction: discord.Interaction) -> bool:
-        if interaction.guild is None:
-            raise app_commands.CheckFailure("Use this in a server.")
-        if not FOUNDER_USER_ID:
+        if _is_founder(interaction):
             return True
-        try:
-            if FOUNDER_USER_ID and interaction.user.id == int(FOUNDER_USER_ID):
+        raise app_commands.CheckFailure("Only the founder can use this command.")
+    return app_commands.check(predicate)
+
+
+def schedule_host_only():
+    """Allow the founder and Sherpa Assistant role to create their own schedules only."""
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if _is_founder(interaction):
+            return True
+        member = interaction.user
+        if interaction.guild is not None and isinstance(member, discord.Member):
+            if SHERPA_ASSISTANT_ROLE_ID:
+                allowed = any(r.id == SHERPA_ASSISTANT_ROLE_ID for r in member.roles)
+            else:
+                allowed = any((r.name or "").strip().lower() in ("sherpa assistant", "sherpa assistants")
+                              for r in member.roles)
+            if allowed:
                 return True
-        except Exception:
-            pass
-        if isinstance(interaction.user, discord.Member):
-            # fallback by role name in case founder id not set
-            if any(r.name.lower() == "founder" for r in interaction.user.roles):
-                return True
-        raise app_commands.CheckFailure("You are not authorized to use this command.")
+        raise app_commands.CheckFailure("Only the founder or Sherpa Assistants can schedule events.")
     return app_commands.check(predicate)
 
 def _is_list_host_only(interaction: discord.Interaction, data: Optional[Dict[str, object]] = None) -> bool:
@@ -2741,7 +2843,7 @@ async def on_ready():
             await load_builds()
             await load_list_sessions()
             try:
-                if _queue_total(QUEUES) <= 0 and await _recover_queues_from_queue_boards():
+                if not _has_authoritative_queue_state() and _queue_total(QUEUES) <= 0 and await _recover_queues_from_queue_boards():
                     await persist_queues()
                     await persist_checked()
                     await persist_catty()
@@ -2960,6 +3062,11 @@ async def on_message(message: discord.Message):
 # ---------------------------
 
 async def _post_activity_board(activity: str, fallback_channel_id: Optional[int] = None) -> None:
+    async with QUEUE_BOARD_LOCK:
+        await _post_activity_board_unlocked(activity, fallback_channel_id)
+
+
+async def _post_activity_board_unlocked(activity: str, fallback_channel_id: Optional[int] = None) -> None:
     # Choose target channel: configured RAID_QUEUE_CHANNEL_ID or provided fallback
     target_channel_id = RAID_QUEUE_CHANNEL_ID or fallback_channel_id
     if not target_channel_id:
@@ -3070,7 +3177,6 @@ async def join_cmd(
     else:
         catty.discard(uid)
     await persist_queues()
-    _append_queue_event("join", act, [uid])
     await persist_checked()
     await persist_catty()
     await interaction.response.send_message(
@@ -3124,7 +3230,6 @@ async def leave_cmd(interaction: discord.Interaction, activity: Optional[str] = 
             _ensure_checked(act).discard(uid)
             _ensure_catty(act).discard(uid)
             await persist_queues(allow_removals=True); await persist_checked(); await persist_catty()
-            _append_queue_event("leave", act, [uid])
             await interaction.response.send_message(f"Left queue: {act}", ephemeral=True)
             await _post_activity_board(act)
             return
@@ -3456,7 +3561,6 @@ async def add_cmd(interaction: discord.Interaction, user: str, activity: Optiona
         # /add does not specify catty/weapon run; default to not requested.
         _ensure_catty(act).discard(uid)
         await persist_queues(); await persist_checked(); await persist_catty()
-        _append_queue_event("add", act, [uid])
         await interaction.response.send_message(f"Added user to queue: {act}", ephemeral=True)
         await _post_activity_board(act)
         return
@@ -3532,7 +3636,6 @@ async def remove_cmd(interaction: discord.Interaction, user: str, activity: Opti
             pass
         if removed_any:
             await persist_queues(allow_removals=True); await persist_checked(); await persist_catty()
-            _append_queue_event("remove", act, list(uid_set))
             await interaction.response.send_message("Removed selected user(s) from queue.", ephemeral=True)
             await _post_activity_board(act)
             return
@@ -3567,8 +3670,6 @@ async def remove_cmd(interaction: discord.Interaction, user: str, activity: Opti
 
     if changed_acts:
         await persist_queues(allow_removals=True); await persist_checked(); await persist_catty()
-        for act in changed_acts:
-            _append_queue_event("remove", act, list(uid_set))
         await interaction.response.send_message(
             f"Removed selected user(s) from queues: {', '.join(changed_acts)}.", ephemeral=True
         )
@@ -3585,59 +3686,45 @@ async def remove_cmd(interaction: discord.Interaction, user: str, activity: Opti
 @app_commands.autocomplete(activity=_activity_autocomplete)
 async def clearqueue_cmd(interaction: discord.Interaction, activity: Optional[str] = None):
     await interaction.response.defer(ephemeral=True)
-    # Refresh queue state from disk first to avoid stale clears in multi-instance setups
-    try:
-        await load_queues()
-        await load_checked()
-        await load_catty()
-    except Exception:
-        pass
-
+    act = None
     if activity:
         act, sug = _resolve_activity(activity, list(ALL_ACTIVITIES) + list(QUEUES.keys()))
         if not act:
             hint = (" Try: " + ", ".join(sug)) if sug else ""
             await interaction.followup.send(f"Unknown activity.{hint}", ephemeral=True)
             return
-
-        queue_was_nonempty = bool(QUEUES.get(act))
-        checked_was_nonempty = bool(CHECKED.get(act))
-        catty_was_nonempty = bool(CATTY_RUNS.get(act))
-        _ensure_queue(act).clear()
-        _ensure_checked(act).clear()
-        _ensure_catty(act).clear()
-        await persist_queues(allow_removals=True); await persist_checked(); await persist_catty()
-        _append_queue_event("clear", act, [])
-        await _post_activity_board(act)
-        if queue_was_nonempty or checked_was_nonempty or catty_was_nonempty:
-            await interaction.followup.send(f"Cleared queue: {act}.", ephemeral=True)
-        else:
-            await interaction.followup.send(f"Queue already empty: {act}.", ephemeral=True)
-        return
-
-    changed_acts: List[str] = []
-    all_acts = set(ALL_ACTIVITIES) | set(QUEUES.keys()) | set(CHECKED.keys()) | set(CATTY_RUNS.keys())
-    for act in all_acts:
-        queue_was_nonempty = bool(QUEUES.get(act))
-        checked_was_nonempty = bool(CHECKED.get(act))
-        catty_was_nonempty = bool(CATTY_RUNS.get(act))
-        _ensure_queue(act).clear()
-        _ensure_checked(act).clear()
-        _ensure_catty(act).clear()
-        if queue_was_nonempty or checked_was_nonempty or catty_was_nonempty:
-            changed_acts.append(act)
-
-    await persist_queues(allow_removals=True); await persist_checked(); await persist_catty()
-    _append_queue_event("clear", None, [])
-    for act in changed_acts:
-        await _post_activity_board(act)
-    if changed_acts:
-        await interaction.followup.send(
-            f"Cleared all queues ({len(changed_acts)} updated): {', '.join(sorted(changed_acts))}.",
-            ephemeral=True,
-        )
+    # Serialize with board posts so a previously captured nonempty board cannot
+    # be published after the reset checkpoint and resurrect cleared members.
+    async with QUEUE_BOARD_LOCK:
+        await load_queues()
+        await load_checked()
+        await load_catty()
+        if not _write_queue_backup(QUEUES, protected=True):
+            await interaction.followup.send("Queue backup could not be saved; no queues cleared.", ephemeral=True)
+            return
+        # The checkpoint survives ephemeral Render disk loss. The bot will not
+        # restore older boards for this scope, even with /restorequeue.
+        checkpoint = discord.Embed(title=QUEUE_RESET_TITLE, description=act or "*", color=0x2F3136)
+        if not await _send_to_channel_id(RAID_QUEUE_CHANNEL_ID, embed=checkpoint):
+            await interaction.followup.send("Could not save the reset checkpoint in the queue channel; no queues cleared.", ephemeral=True)
+            return
+        all_acts = {act} if act else set(ALL_ACTIVITIES) | set(QUEUES) | set(CHECKED) | set(CATTY_RUNS)
+        changed_acts = [a for a in all_acts if QUEUES.get(a) or CHECKED.get(a) or CATTY_RUNS.get(a)]
+        for a in all_acts:
+            _ensure_queue(a).clear()
+            _ensure_checked(a).clear()
+            _ensure_catty(a).clear()
+        if not await persist_queues(allow_removals=True):
+            await interaction.followup.send("Reset checkpoint posted, but local queue save failed. Review storage before restarting.", ephemeral=True)
+            return
+        await persist_checked()
+        await persist_catty()
+        for a in ([act] if act else changed_acts):
+            await _post_activity_board_unlocked(a)
+    if act:
+        await interaction.followup.send(f"Cleared queue: {act}.", ephemeral=True)
     else:
-        await interaction.followup.send("All queues are already empty.", ephemeral=True)
+        await interaction.followup.send(f"Cleared all queues ({len(changed_acts)} updated).", ephemeral=True)
 
 @bot.tree.command(name="cancel", description="Cancel an event: deletes its embed(s) and prevents restore")
 @app_commands.describe(message_id="(Optional) event message ID to cancel")
@@ -3958,6 +4045,9 @@ async def _edit_check_people_picker(
     owner_id: int,
     category: Optional[str],
 ) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer()
+    await _prime_member_names(interaction.guild, list(QUEUES.get(activity) or []))
     embed = _check_people_embed(interaction.guild, activity)
     view = CheckPeopleView(activity, owner_id, category, interaction.guild)
     if interaction.response.is_done():
@@ -4055,11 +4145,7 @@ class CheckPeopleSelect(discord.ui.Select):
                 uid_int = int(uid)
             except Exception:
                 continue
-            name = str(uid_int)
-            if guild:
-                mem = guild.get_member(uid_int)
-                if mem:
-                    name = mem.display_name or mem.name or name
+            name = _display_name(guild, uid_int)
             mark = "✅" if uid_int in checked else "⬜"
             label = f"{mark} {name}"
             if label in seen_labels:
@@ -4213,10 +4299,11 @@ async def check_cmd(
         return
 
     if act:
-        await interaction.response.send_message(
+        await interaction.response.defer(ephemeral=True)
+        await _prime_member_names(guild, list(QUEUES.get(act) or []))
+        await interaction.edit_original_response(
             embed=_check_people_embed(guild, act),
             view=CheckPeopleView(act, interaction.user.id, category or _category_for_activity(act), guild),
-            ephemeral=True,
         )
         return
 
@@ -5788,8 +5875,8 @@ async def on_message_delete(message: discord.Message):
 # /schedule
 # ---------------------------
 
-@bot.tree.command(name="schedule", description="(Founder) Create event: 2 embeds + 2 announcements, DM queue, reminders")
-@founder_only()
+@bot.tree.command(name="schedule", description="Create event, announce it, DM the queue, and send reminders")
+@schedule_host_only()
 @app_commands.describe(
     activity="Activity name",
     datetime_str="Date and time (MM-DD HH:MM, 24h)",
@@ -6149,7 +6236,7 @@ async def schedule_cmd(
         try:
             for sid in list(sherpa_ids):
                 try:
-                    m = guild.get_member(sid) if guild else None
+                    m = await _get_guild_member(guild, sid)
                     if not m: continue
                     dm = await m.create_dm()
                     content = (
@@ -6171,7 +6258,7 @@ async def schedule_cmd(
             if int(uid) in pre_slotted_players or int(uid) in pre_slotted_sherpas:
                 continue
             try:
-                m = guild.get_member(uid) if guild else None
+                m = await _get_guild_member(guild, uid)
                 if not m: continue
                 dm = await m.create_dm()
                 await dm.send(
@@ -6192,7 +6279,7 @@ async def schedule_cmd(
         for uid in data.get("players", []) or []:
             try:
                 if uid in pre_dmed: continue
-                m = guild.get_member(uid) if guild else None
+                m = await _get_guild_member(guild, uid)
                 if not m: continue
                 dm = await m.create_dm()
                 content = (
