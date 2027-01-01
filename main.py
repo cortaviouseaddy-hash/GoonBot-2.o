@@ -27,6 +27,7 @@ from discord.ext import commands
 from env_safety import get_token, load_dotenv_file
 from tikfinity_live import start_tikfinity_monitor
 from tikfinity_relay import relay_enabled, load_live_relay
+from website_queue import WebsiteQueueBridge, ReceiptStore, bridge_key, result as web_result, GUILD_ID as WEBSITE_GUILD_ID
 from activity_media import find_activity_image, make_activity_card, is_managed_activity_attachment
 import schedule_roster as sr
 
@@ -2054,7 +2055,7 @@ def _read_checked_from_disk() -> Dict[str, Set[int]]:
     except Exception:
         return {}
 
-def _write_checked_to_disk(state: Dict[str, Set[int]]) -> None:
+def _write_checked_to_disk(state: Dict[str, Set[int]]) -> bool:
     try:
         tmp_path = f"{CHECKED_FILE}.tmp"
         serializable = {str(k): [int(x) for x in (v or set())] for k, v in state.items()}
@@ -2073,11 +2074,13 @@ def _write_checked_to_disk(state: Dict[str, Set[int]]) -> None:
                 os.close(dir_fd)
         except Exception:
             pass
+        return True
     except Exception as e:
         try:
             print("Checked write failed:", e)
         except Exception:
             pass
+        return False
 
 async def persist_checked() -> None:
     async with CHECKED_LOCK:
@@ -2117,7 +2120,7 @@ def _read_catty_from_disk() -> Dict[str, Set[int]]:
     except Exception:
         return {}
 
-def _write_catty_to_disk(state: Dict[str, Set[int]]) -> None:
+def _write_catty_to_disk(state: Dict[str, Set[int]]) -> bool:
     try:
         tmp_path = f"{CATTY_FILE}.tmp"
         serializable = {str(k): [int(x) for x in (v or set())] for k, v in state.items()}
@@ -2136,11 +2139,13 @@ def _write_catty_to_disk(state: Dict[str, Set[int]]) -> None:
                 os.close(dir_fd)
         except Exception:
             pass
+        return True
     except Exception as e:
         try:
             print("Catty write failed:", e)
         except Exception:
             pass
+        return False
 
 async def persist_catty() -> None:
     async with CATTY_LOCK:
@@ -2897,6 +2902,16 @@ async def on_ready():
                 print("TikFinity LIVE monitor failed to start:", e)
             except Exception:
                 pass
+    # Outbound-only website queue bridge; explicitly opt in with the separate
+    # signing key. Do not start until authoritative queue recovery completed.
+    key = bridge_key()
+    task = getattr(bot, "_website_queue_task", None)
+    if key and getattr(bot, "_queues_loaded", False) and (task is None or task.done()):
+        try:
+            bridge = WebsiteQueueBridge(key, ReceiptStore(os.path.join(DATA_DIR, "website_queue_receipts.sqlite3")), _apply_website_queue_job)
+            bot._website_queue_task = bot.loop.create_task(bridge.run(bot))
+        except Exception:
+            print("Website queue bridge could not initialize; disabled")
     print(f"Ready as {bot.user}")
 
 @bot.event
@@ -3119,90 +3134,142 @@ async def _post_all_activity_boards(fallback_channel_id: Optional[int] = None):
 # Slash Commands
 # ---------------------------
 
-@bot.tree.command(name="join", description="Join an activity queue")
-@app_commands.describe(
-    activity="Choose an activity to join",
-    catty_weapon_run="Need catty/weapon run? (Yes/No)",
-)
-@app_commands.choices(
-    catty_weapon_run=[
-        app_commands.Choice(name="No", value="no"),
-        app_commands.Choice(name="Yes", value="yes"),
-    ]
-)
-@app_commands.autocomplete(activity=_activity_autocomplete)
-async def join_cmd(
-    interaction: discord.Interaction,
-    activity: str,
-    catty_weapon_run: str = "no",
-):
-    member = interaction.user if isinstance(interaction.user, discord.Member) else None
-    # Queue is for players; Sherpas and Assistants should use Sherpa signup posts instead.
+def _website_activity(activity: str) -> Optional[str]:
+    """Accept exact preset names or explicitly normalized site-friendly aliases."""
+    aliases = {
+        "sundered doctrine": "sunder doctrine",
+        "vesper s host": "vesper host",
+        "vespers host": "vesper host",
+        "shattered throne": "the shattered throne",
+        "ghosts of the deep": "ghost of the deep",
+    }
+    normalized = _normalize_activity_text(activity)
+    normalized = aliases.get(normalized, normalized)
+    candidates = [a for a in ALL_ACTIVITIES if _normalize_activity_text(a) == normalized]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+async def _perform_player_join(member, uid: int, act: str, catty_needed: bool):
+    """The authoritative /join mutation, shared by slash commands and website.
+
+    Take the same board lock used by /clearqueue, then all three local data
+    locks. No await occurs between load/limit/check and the durable writes.
+    Only publish a joined result when queue persistence succeeded; a failure
+    after a journal write is uncertain, not equivalent to an unmodified queue.
+    """
     if member and (_is_sherpa(member) or _is_sherpa_assistant(member)):
-        await interaction.response.send_message("Sherpas and Sherpa Assistants cannot join queues.", ephemeral=True)
-        return
+        return web_result("sherpa", "Sherpas and Sherpa Assistants cannot join queues.", activity=act)
+    async with QUEUE_BOARD_LOCK:
+        async with QUEUES_LOCK, CHECKED_LOCK, CATTY_LOCK:
+            if _has_authoritative_queue_state() is False and _queue_total(QUEUES):
+                return web_result("storage_error", "Queue storage is not ready. Please try again later.", activity=act)
+            state = _read_queues_from_disk()
+            QUEUES.clear()
+            QUEUES.update({str(k): list(v) for k, v in state.items()})
+            # Retain the existing load_checked/load_catty semantics.
+            for k, v in _read_checked_from_disk().items():
+                CHECKED[k] = set(v)
+            for k, v in _read_catty_from_disk().items():
+                CATTY_RUNS[k] = set(v)
+            now = sr.utc_now()
+            until = int(COOLDOWNS.get(act, {}).get(uid, 0) or 0)
+            if until and now < until:
+                hrs = max(1, int((until - now + 3599) // 3600))
+                return web_result("cooldown", f"You can rejoin the {act} queue in ~{hrs} hour(s).", activity=act)
+            in_any = [a for a, q in QUEUES.items() if uid in q]
+            catty = _ensure_catty(act)
+            if act in in_any:
+                q = _ensure_queue(act)
+                pos, total = q.index(uid) + 1, len(q)
+                if (uid in catty) == catty_needed:
+                    return web_result("already_queued", "You're already in that queue.", activity=act, position=pos, total=total)
+                before = set(catty)
+                (catty.add if catty_needed else catty.discard)(uid)
+                if not _write_catty_to_disk(CATTY_RUNS):
+                    CATTY_RUNS[act] = before
+                    return web_result("uncertain", "Could not confirm catalyst preference. Check Discord before trying again.", activity=act)
+                terminal = web_result("updated", f"You're already in that queue. Updated catty/weapon run: {'Yes ⭐' if catty_needed else 'No'}", activity=act, position=pos, total=total)
+            elif len(in_any) >= 2:
+                return web_result("queue_limit", "You can be in at most 2 different activity queues.", activity=act)
+            else:
+                prev_checked = set(_ensure_checked(act))
+                prev_catty = set(catty)
+                _ensure_queue(act).append(uid)
+                _ensure_checked(act).discard(uid)
+                (catty.add if catty_needed else catty.discard)(uid)
+                # Write checked/catty first. A failed ancillary write must not
+                # append a new user. If a later queue write fails after its
+                # journal commit, reload the authoritative recovered data and
+                # state the outcome as uncertain.
+                if not (_write_checked_to_disk(CHECKED) and _write_catty_to_disk(CATTY_RUNS)):
+                    QUEUES.clear()
+                    QUEUES.update({str(k): list(v) for k, v in state.items()})
+                    CHECKED[act] = prev_checked
+                    CATTY_RUNS[act] = prev_catty
+                    _write_checked_to_disk(CHECKED)
+                    _write_catty_to_disk(CATTY_RUNS)
+                    return web_result("storage_error", "Could not save signup details. No new queue slot was confirmed.", activity=act)
+                if not _write_queues_to_disk(QUEUES):
+                    QUEUES.clear()
+                    QUEUES.update(_read_queues_from_disk())
+                    return web_result("uncertain", "Could not confirm the queue save. Check Discord before trying again.", activity=act)
+                _set_queue_empty_marker(_queue_total(QUEUES) == 0)
+                q = _ensure_queue(act)
+                terminal = web_result("joined", f"Joined queue for: {act}" + (" (⭐ catty/weapon run requested)" if catty_needed else ""),
+                                      activity=act, position=q.index(uid) + 1, total=len(q))
+    # Board lock may be queued by another action; render the current state
+    # after the local transaction, never resurrect a stale board.
+    return terminal
+
+
+async def _apply_website_queue_job(job):
+    if str(job.guild_id) != WEBSITE_GUILD_ID:
+        return web_result("not_member", "Join the Real G Inc. Discord server before signing up.")
+    guild = bot.get_guild(int(WEBSITE_GUILD_ID))
+    if guild is None:
+        return web_result("storage_error", "Discord verification is temporarily unavailable. Please try again later.")
+    try:
+        member = await asyncio.wait_for(guild.fetch_member(int(job.user_id)), timeout=6)
+    except discord.NotFound:
+        return web_result("not_member", "Join the Real G Inc. Discord server before signing up.")
+    except Exception:
+        return web_result("storage_error", "Could not verify Discord membership. Please try again later.")
+    if (str(getattr(member, "id", "")) != job.user_id or
+            str(getattr(getattr(member, "guild", None), "id", "")) != WEBSITE_GUILD_ID or
+            getattr(member, "bot", True) or getattr(member, "pending", True) or
+            not getattr(member, "roles", None)):
+        return web_result("not_member", "Join the Real G Inc. Discord server and finish membership verification first.")
+    act = _website_activity(job.activity)
+    if not act:
+        return web_result("unknown_activity", "Unknown activity. Choose a supported activity and try again.")
+    terminal = await _perform_player_join(member, int(job.user_id), act, job.catty)
+    if terminal["code"] in ("joined", "updated"):
+        try:
+            await asyncio.wait_for(_post_activity_board(act), timeout=7)
+        except Exception:
+            terminal["message"] += " Your queue was saved, but Discord board refresh may be delayed."
+    return terminal
+
+
+@bot.tree.command(name="join", description="Join an activity queue")
+@app_commands.describe(activity="Choose an activity to join", catty_weapon_run="Need catty/weapon run? (Yes/No)")
+@app_commands.choices(catty_weapon_run=[app_commands.Choice(name="No", value="no"), app_commands.Choice(name="Yes", value="yes")])
+@app_commands.autocomplete(activity=_activity_autocomplete)
+async def join_cmd(interaction: discord.Interaction, activity: str, catty_weapon_run: str = "no"):
+    member = interaction.user if isinstance(interaction.user, discord.Member) else None
     act, sug = _resolve_activity(activity)
     if not act:
         hint = (" Try: " + ", ".join(sug)) if sug else ""
         await interaction.response.send_message(f"Unknown activity.{hint}", ephemeral=True)
         return
-    try:
-        await load_queues()
-        await load_checked()
-        await load_catty()
-    except Exception:
-        pass
-    uid = interaction.user.id
-    catty_needed = str(catty_weapon_run or "no").strip().lower() == "yes"
-    catty = _ensure_catty(act)
-    # Enforce cooldown for players who just completed this activity via /schedule
-    try:
-        now = int(datetime.utcnow().timestamp())
-        cd_map = COOLDOWNS.get(act, {})
-        until = int(cd_map.get(uid, 0) or 0)
-        if until and now < until:
-            remaining = until - now
-            hrs = max(1, int((remaining + 3599) // 3600))
-            await interaction.response.send_message(
-                f"You can rejoin the {act} queue in ~{hrs} hour(s).", ephemeral=True
-            )
-            return
-    except Exception:
-        pass
-    in_any = [a for a, lst in QUEUES.items() if uid in lst]
-    if act in in_any:
-        before = uid in catty
-        if catty_needed:
-            catty.add(uid)
-        else:
-            catty.discard(uid)
-        if before != catty_needed:
-            await persist_catty()
-            await interaction.response.send_message(
-                f"You're already in that queue. Updated catty/weapon run: {'Yes ⭐' if catty_needed else 'No'}",
-                ephemeral=True,
-            )
-            await _post_activity_board(act)
-            return
-        await interaction.response.send_message("You're already in that queue.", ephemeral=True)
-        return
-    if len(in_any) >= 2:
-        await interaction.response.send_message("You can be in at most 2 different activity queues.", ephemeral=True)
-        return
-    _ensure_queue(act).append(uid)
-    _ensure_checked(act).discard(uid)
-    if catty_needed:
-        catty.add(uid)
-    else:
-        catty.discard(uid)
-    await persist_queues()
-    await persist_checked()
-    await persist_catty()
-    await interaction.response.send_message(
-        f"Joined queue for: {act}" + (" (⭐ catty/weapon run requested)" if catty_needed else ""),
-        ephemeral=True,
-    )
-    await _post_activity_board(act)
+    # Defer so board/reset serialization never misses the Discord deadline.
+    await interaction.response.defer(ephemeral=True)
+    terminal = await _perform_player_join(member, int(interaction.user.id), act,
+                                          str(catty_weapon_run or "no").strip().lower() == "yes")
+    await interaction.followup.send(terminal["message"], ephemeral=True)
+    if terminal["code"] in ("joined", "updated"):
+        await _post_activity_board(act)
+
 @bot.tree.command(name="leave", description="Leave an activity queue or an event by message ID")
 @app_commands.describe(activity="(Optional) activity name to leave", message_id="(Optional) event message ID to leave")
 @app_commands.autocomplete(activity=_activity_autocomplete)
