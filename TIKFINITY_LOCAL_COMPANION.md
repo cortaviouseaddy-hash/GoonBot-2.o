@@ -9,10 +9,11 @@ Official references:
 
 ## 1. Observe one real stream (no Discord pings)
 
-On Goons-PC, download this script from the repository. Use a Python 3.10+ installation. In PowerShell in that folder:
+On Goons-PC use Node.js 22 or newer (v22.19.0 was verified on this PC). Download `tikfinity_local_companion.mjs` and `test_tikfinity_local_companion.mjs` from the feature branch. No Python, package installation, or third-party dependency needed. In PowerShell in that folder:
 
-    py -m pip install aiohttp
-    py tikfinity_local_companion.py
+    node tikfinity_local_companion.mjs
+
+The config frame only describes configured TikFinity actions; it is not proof of live. The local WebSocket was verified reachable from Goons-PC while offline.
 
 Leave TikFinity's Windows desktop app running, configured to your own GFerryGoon profile. Start the companion before going live; once actually live, connect TikFinity to GFerryGoon normally, then end the stream. Keep a record of the real event names and relevant field paths printed by the companion (no chat messages, viewer data, tokens, or raw room identifiers are logged). Do not use TikFinity's gift/follow simulator as evidence. Reconnect during the same actual stream to confirm the room identifier is stable. Check a second genuine LIVE if needed to confirm its room ID changes.
 
@@ -42,7 +43,7 @@ First run **without** --send again and observe the next actual stream; one "DRY 
 
 Once the observed LIVE start signal and channel are verified, stop the dry-run process and run:
 
-    py tikfinity_local_companion.py --send
+    node tikfinity_local_companion.mjs --send
 
 Run this companion before streaming. Keep it running in the Windows user session or configure a user-authorized Windows startup/scheduled task under that same account, with the secret supplied privately to that process. No configuration or scheduled task has been created by this patch. You can stop it with Ctrl+C. The existing cloud PR96 monitor should remain with **no start events configured** (remove TIKFINITY_LIVE_START_EVENTS only after verifying the existing production setting and receiving approval); don't configure both notification sources together. The cloud monitor can be disabled later if desired to eliminate refused-connection logs.
 
@@ -58,13 +59,15 @@ This announces TikTok LIVE; it does not independently assert Twitch is live. Bot
 ## Safety/reliability
 
 - Only actual configured LIVE-start event + exact creator + valid TikTok room ID qualifies. Socket status, viewer activity, unrelated accounts and malformed records never qualify. Configuration defaults to observation-only. --send is explicit, and rejects no-start/room/owner configuration.
-- Local state is in LOCALAPPDATA\GoonBotLive\announced_rooms.json (or TIKFINITY_LOCAL_STATE_PATH). It remembers all announced/reserved room IDs across reconnects, ends and process restarts. The OS lock prevents concurrent sending instances using the same state file. A new distinct actual TikTok room ID is the only fresh stream. Do not delete the state file during a stream.
+- Local state is in LOCALAPPDATA\GoonBotLive\announced_rooms.json (or TIKFINITY_LOCAL_STATE_PATH). It remembers all announced/reserved room IDs across reconnects, ends and process restarts. The Node version uses an exclusive lock file to prevent concurrent sending instances using the same state file. If Node is forcibly killed or the PC crashes, the lock remains; do not remove it until confirming the original companion process is stopped. This is a fail-closed safeguard. A new distinct actual TikTok room ID is the only fresh stream. Do not delete the state file during a stream.
 - The room is reserved on disk before posting, preventing duplicate @everyone if Discord accepted the message but its response was lost. A definite 429 can be retried with Discord's retry_after delay (bounded); ambiguous timeout/5xx or other failures fail closed for that room. Check the Discord channel manually before any repeat. This chooses avoiding spam over falsely claiming exactly-once delivery during network failure.
 - The script makes no raw TikTok viewer data logs, includes no webhook credentials, rejects redirects/untrusted webhook domains and uses TLS for outbound Discord.
 - Reconnect uses backoff; stops on corrupted/unwritable state rather than risking accidental duplicate announcements. One instance only, keep the same state path.
 
 ## Offline tests
 
-    py -m unittest -v test_tikfinity_local_companion
+    node --test test_tikfinity_local_companion.mjs
 
 Tests use a deliberately fictional start event, mocked Discord transport, and simulated durable state. They don't connect to TikFinity or Discord. Passing tests are not evidence of actual LIVE event metadata or active delivery.
+
+The original Python implementation remains on this feature branch for reference, but the Node companion is the preferred Windows version. Do not run both senders.
