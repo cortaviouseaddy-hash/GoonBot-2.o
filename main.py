@@ -27,6 +27,7 @@ from discord.ext import commands
 from env_safety import get_token, load_dotenv_file
 from tikfinity_live import start_tikfinity_monitor
 from activity_media import find_activity_image, make_activity_card, is_managed_activity_attachment
+import schedule_roster as sr
 
 try:
     from zoneinfo import ZoneInfo  # Python 3.9+
@@ -519,7 +520,7 @@ async def _get_guild_member(guild: Optional[discord.Guild], uid: int) -> Optiona
     try:
         member = guild.get_member(int(uid))
         return member or await guild.fetch_member(int(uid))
-    except (discord.HTTPException, ValueError, TypeError):
+    except (discord.HTTPException, asyncio.TimeoutError, OSError, ValueError, TypeError):
         return None
 
 
@@ -1247,7 +1248,7 @@ def _apply_activity_image(embed: discord.Embed, activity: str, *, encounter: Opt
         if file:
             file.close()
         print("Activity image failed:", e)
-        embed.remove_image()
+        embed.set_image(url=None)
         return embed, None
     return embed, file
 
@@ -2650,7 +2651,9 @@ def _is_list_host_only(interaction: discord.Interaction, data: Optional[Dict[str
 def _is_promoter_or_founder(interaction: discord.Interaction, data: Optional[Dict[str, object]] = None) -> bool:
     try:
         uid = int(interaction.user.id)
-        if FOUNDER_USER_ID and uid == int(FOUNDER_USER_ID):
+        if data and data.get("guild_id") and (not interaction.guild or int(data["guild_id"]) != int(interaction.guild.id)):
+            return False
+        if _is_founder(interaction):
             return True
         if data and "promoter_id" in data and int(data["promoter_id"]) == uid:
             return True
@@ -2685,7 +2688,7 @@ async def _render_event_embed(guild: Optional[discord.Guild], activity: str, dat
 
     promoter_id = data.get("promoter_id")
     if promoter_id:
-        host_label = "Host" if is_user_event else "Scheduled by"
+        host_label = "Host" if is_user_event else ("Sherpa Leader" if sr.is_schedule(data) else "Scheduled by")
         embed.add_field(name=host_label, value=f"<@{promoter_id}>", inline=True)
         try:
             member = guild.get_member(int(promoter_id)) if guild and promoter_id else None
@@ -2726,12 +2729,17 @@ async def _render_event_embed(guild: Optional[discord.Guild], activity: str, dat
     if not is_user_event:
         reserved = int(data.get("reserved_sherpas", 0) or 0)
         if reserved or sherpas:
-            if sherpas:
-                sherpa_names = ", ".join(f"<@{int(x)}>" for x in list(sherpas)[:10])
+            joined_sherpas = [x for x in sorted(sherpas) if not sr.is_schedule(data) or int(x) != sr.leader(data)]
+            if joined_sherpas:
+                sherpa_names = ", ".join(f"<@{int(x)}>" for x in joined_sherpas[:10])
+            elif sr.is_schedule(data) and reserved <= 1:
+                sherpa_names = "_No additional slots reserved_"
             else:
                 sherpa_names = "_Open — claim on the Sherpa signup post_"
+            sherpa_title = (f"Joined Sherpas ({len(joined_sherpas)}/{max(0, reserved - 1)})"
+                            if sr.is_schedule(data) else f"Sherpas ({len(sherpas)}/{reserved})")
             embed.add_field(
-                name=f"Sherpas ({len(sherpas)}/{reserved})",
+                name=sherpa_title,
                 value=sherpa_names,
                 inline=False,
             )
@@ -3200,6 +3208,24 @@ async def leave_cmd(interaction: discord.Interaction, activity: Optional[str] = 
         if not data:
             await interaction.response.send_message("No event found with that message ID.", ephemeral=True)
             return
+        if sr.is_schedule(data):
+            if data.get("guild_id") and (not interaction.guild or int(interaction.guild.id) != int(data["guild_id"])):
+                await interaction.response.send_message("This event belongs to a different server.", ephemeral=True)
+                return
+            if uid == sr.leader(data):
+                await interaction.response.send_message("The Sherpa Leader cannot leave; cancel the event instead.", ephemeral=True)
+                return
+            if sr.where(data, uid) in ("sherpas", "sherpa_backup"):
+                changed, moved = sr.remove_sherpa(data, uid)
+                await _dm_sherpa_promotions(interaction.guild, data, moved)
+            else:
+                was_player = sr.where(data, uid) == "players"
+                changed, moved = sr.remove_player(data, uid)
+                await _schedule_roster_effects(interaction.guild, data, moved, departed=[uid] if was_player else [])
+            await interaction.response.send_message("Left the event." if changed else "You're not in this event.", ephemeral=True)
+            if changed and interaction.guild:
+                await _update_schedule_message(interaction.guild, message_id)
+            return
         participants: List[int] = data.get("players", [])  # type: ignore
         backups: List[int] = data.get("backups", [])  # type: ignore
         if uid in participants:
@@ -3287,9 +3313,13 @@ async def leave_cmd(interaction: discord.Interaction, activity: Optional[str] = 
             return
     await interaction.response.send_message("Specify an activity or a message_id to leave.", ephemeral=True)
 
-@bot.tree.command(name="promote", description="Assign Sherpa Assistant role to a chosen user and announce it")
+@bot.tree.command(name="promote", description="Founder only: assign Sherpa Assistant role and announce it")
+@founder_only()
 @app_commands.describe(user="User to promote to Sherpa Assistant")
 async def promote_cmd(interaction: discord.Interaction, user: discord.User):
+    if not _is_founder(interaction):
+        await interaction.response.send_message("Only the founder can assign the Sherpa Assistant role.", ephemeral=True)
+        return
     # Acknowledge early to avoid interaction timeouts while we work
     try:
         if not interaction.response.is_done():
@@ -3356,8 +3386,16 @@ async def promote_cmd(interaction: discord.Interaction, user: discord.User):
         except Exception:
             pass
         return
-    # If no event context, allow the command to run without founder restriction
-    # This enables promoting users even when not tied to a specific event.
+    # This command assigns a SERVER-WIDE role (not an event slot).
+    # /schedule access does not authorize global role grants.
+    if not _is_founder(interaction):
+        msg = "Only the founder can assign the Sherpa Assistant role."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+        return
+
 
     promoted_uid = int(user.id)
     promoted_member: Optional[discord.Member] = None
@@ -3398,18 +3436,24 @@ async def promote_cmd(interaction: discord.Interaction, user: discord.User):
             assign_error = "SHERPA_ASSISTANT_ROLE_ID not configured."
 
     # If we have event context, update event's sherpa lists and refresh the message
-    if data is not None:
+    if data is not None and assigned:
         try:
-            sherpas: Set[int] = data.get("sherpas") or set()  # type: ignore
-            sbackup: Set[int] = data.get("sherpa_backup") or set()  # type: ignore
-            if promoted_uid in sbackup:
-                sbackup.discard(promoted_uid)
-                data["sherpa_backup"] = sbackup
-            if promoted_uid not in sherpas:
+            if sr.is_schedule(data):
+                # Move existing player/backup into an available Sherpa slot or
+                # ordered Sherpa backup. Never occupy both or exceed capacity.
+                removed, moved = sr.remove_player(data, promoted_uid)
+                sr.claim_sherpa(data, promoted_uid)
+                await _dm_promoted_users(guild, moved, data)
+                if guild and selected_mid is not None:
+                    await _update_schedule_message(guild, selected_mid)
+            else:
+                sherpas: Set[int] = set(data.get("sherpas") or [])
+                sbackup = [uid for uid in (data.get("sherpa_backup") or []) if uid != promoted_uid]
                 sherpas.add(promoted_uid)
                 data["sherpas"] = sherpas
-            if guild and selected_mid is not None:
-                await _update_schedule_message(guild, selected_mid)
+                data["sherpa_backup"] = sbackup
+                if guild and selected_mid is not None:
+                    await _update_schedule_message(guild, selected_mid)
         except Exception:
             pass
 
@@ -3515,6 +3559,19 @@ async def add_cmd(interaction: discord.Interaction, user: str, activity: Optiona
         if not _is_promoter_or_founder(interaction, data):
             await interaction.response.send_message("Only the promoter or founder can add users to this event.", ephemeral=True)
             return
+        if sr.is_schedule(data):
+            if data.get("cancelled") or sr.utc_now() >= int(data.get("start_ts") or 0):
+                await interaction.response.send_message("This event is closed.", ephemeral=True)
+                return
+            if sr.where(data, uid):
+                await interaction.response.send_message("User is already in this event.", ephemeral=True)
+                return
+            placed, moved, bumped = sr.add_player(data, uid)
+            await interaction.response.send_message("Added user as " + ("Player" if placed == "players" else "Backup") + ".", ephemeral=True)
+            await _schedule_roster_effects(guild, data, moved, bumped, direct_uid=uid)
+            if guild:
+                await _update_schedule_message(guild, message_id)
+            return
         participants: List[int] = data.get("players", [])  # type: ignore
         backups: List[int] = data.get("backups", [])  # type: ignore
         cap = int(data.get("capacity", 0))
@@ -3590,6 +3647,23 @@ async def remove_cmd(interaction: discord.Interaction, user: str, activity: Opti
             return
         if not _is_promoter_or_founder(interaction, data):
             await interaction.response.send_message("Only the promoter or founder can remove users from this event.", ephemeral=True)
+            return
+        if sr.is_schedule(data):
+            # Remove the whole requested set first; no soon-to-be-removed backup
+            # may be promoted into a vacated player slot.
+            sr.normalize(data)
+            old_players = list(data["players"])
+            old_backups = list(data["backups"])
+            data["players"] = [u for u in old_players if u not in uid_set]
+            data["backups"] = [u for u in old_backups if u not in uid_set]
+            data["locked_players"] = set(data["locked_players"]) - uid_set
+            removed_any = data["players"] != old_players or data["backups"] != old_backups
+            moved = sr.fill_players(data) if data["players"] != old_players else []
+            await interaction.response.send_message("Removed selected user(s) from event." if removed_any else "None of the specified users are in that event.", ephemeral=True)
+            if removed_any:
+                await _schedule_roster_effects(guild, data, moved, departed=[uid for uid in old_players if uid in uid_set])
+                if guild:
+                    await _update_schedule_message(guild, message_id)
             return
         participants: List[int] = data.get("players", [])  # type: ignore
         backups: List[int] = data.get("backups", [])  # type: ignore
@@ -5317,6 +5391,25 @@ class ConfirmView(discord.ui.View):
         data = SCHEDULES.get(self.mid)
         if not data:
             await interaction.response.send_message("Event no longer exists.", ephemeral=True); return
+        if sr.is_schedule(data):
+            if data.get("cancelled") or sr.utc_now() >= int(data.get("start_ts") or 0):
+                await interaction.response.send_message("This event is no longer accepting confirmations.", ephemeral=True)
+                return
+            previous = sr.where(data, self.uid)
+            if previous in ("sherpas", "sherpa_backup", "players"):
+                await interaction.response.send_message("You're already accounted for.", ephemeral=True)
+                return
+            placed, moved, bumped = sr.add_player(data, self.uid)
+            await interaction.response.send_message(
+                "Locked in. See you there! ✅" if placed == "players" else "Roster is full — added as Backup.",
+                ephemeral=True,
+            )
+            guild = interaction.client.get_guild(int(data["guild_id"])) if data.get("guild_id") else None
+            await _schedule_roster_effects(guild, data, moved, bumped, direct_uid=self.uid)
+            if guild:
+                await _update_schedule_message(guild, self.mid)
+            _log_confirmation(self.mid, self.uid, "confirm", str(placed))
+            return
         if _user_in_any_event_list(data, self.uid) == "sherpas":
             await interaction.response.send_message("You're already locked in as a Sherpa for this run.", ephemeral=True)
             return
@@ -5431,6 +5524,16 @@ class ConfirmView(discord.ui.View):
         if interaction.user.id != self.uid:
             await interaction.response.send_message("This DM button isn't for you.", ephemeral=True); return
         data = SCHEDULES.get(self.mid)
+        if sr.is_schedule(data):
+            was_player = sr.where(data, self.uid) == "players"
+            changed, moved = sr.remove_player(data, self.uid)
+            await interaction.response.send_message("All good. Thanks for letting us know.", ephemeral=True)
+            guild = interaction.client.get_guild(int(data["guild_id"])) if data.get("guild_id") else None
+            if changed:
+                await _schedule_roster_effects(guild, data, moved, departed=[self.uid] if was_player else [])
+                if guild:
+                    await _update_schedule_message(guild, self.mid)
+            return
         if data:
             participants: List[int] = data.get("players", [])  # type: ignore
             if self.uid in participants:
@@ -5452,6 +5555,22 @@ class SherpaConfirmView(discord.ui.View):
         data = SCHEDULES.get(self.mid)
         if not data:
             await interaction.response.send_message("Event no longer exists.", ephemeral=True); return
+        if sr.is_schedule(data):
+            guild = interaction.client.get_guild(int(data["guild_id"])) if data.get("guild_id") else None
+            member = await _get_guild_member(guild, self.uid)
+            if not member or not (_is_sherpa(member) or _is_sherpa_assistant(member)):
+                await interaction.response.send_message("Only members with a Sherpa role can use this signup.", ephemeral=True)
+                return
+            if data.get("cancelled") or sr.utc_now() >= int(data.get("start_ts") or 0):
+                await interaction.response.send_message("This signup is closed.", ephemeral=True)
+                return
+            changed, placed = sr.claim_sherpa(data, self.uid)
+            await interaction.response.send_message(
+                "Locked in as Sherpa. Thank you! ✅" if placed == "sherpas" else "You're on Sherpa Backup." if placed == "sherpa_backup" else "You're already accounted for.",
+                ephemeral=True)
+            if changed and guild:
+                await _update_schedule_message(guild, self.mid)
+            return
         sherpas: Set[int] = data.get("sherpas") or set()  # type: ignore
         reserved = int(data.get("reserved_sherpas", 0))
         if self.uid in sherpas:
@@ -5480,6 +5599,18 @@ class SherpaConfirmView(discord.ui.View):
         if interaction.user.id != self.uid:
             await interaction.response.send_message("This DM button isn't for you.", ephemeral=True); return
         data = SCHEDULES.get(self.mid)
+        if sr.is_schedule(data):
+            changed, moved = sr.remove_sherpa(data, self.uid)
+            await interaction.response.send_message(
+                "All good. Thanks for letting us know." if self.uid != sr.leader(data) else "The Sherpa Leader cannot leave; cancel the event instead.",
+                ephemeral=True,
+            )
+            guild = interaction.client.get_guild(int(data["guild_id"])) if data.get("guild_id") else None
+            if changed:
+                await _dm_sherpa_promotions(guild, data, moved)
+                if guild:
+                    await _update_schedule_message(guild, self.mid)
+            return
         if data:
             sherpas: Set[int] = data.get("sherpas") or set()  # type: ignore
             sbackup: Set[int] = data.get("sherpa_backup") or set()  # type: ignore
@@ -5494,6 +5625,8 @@ class SherpaConfirmView(discord.ui.View):
 # ---------------------------
 
 def _autofill_from_backups(data: Dict[str, object]):
+    if sr.is_schedule(data):
+        return sr.fill_players(data)
     cap = int(data.get("capacity", 0))
     reserved = int(data.get("reserved_sherpas", 0))
     player_slots = max(0, cap - reserved)
@@ -5505,6 +5638,54 @@ def _autofill_from_backups(data: Dict[str, object]):
         if nxt not in participants:
             participants.append(nxt); moved.append(nxt)
     return moved
+
+async def _schedule_roster_effects(guild, data, moved, bumped=(), *, direct_uid=None, departed=()):
+    """Queue-check/cooldown bookkeeping and messages for changed slots only."""
+    promoted = [uid for uid in moved if uid != direct_uid]
+    await _dm_promoted_users(guild, promoted, data)
+    if direct_uid is not None and direct_uid in moved:
+        activity = str(data.get("activity") or "")
+        await _mark_queue_participants_checked(activity, [direct_uid])
+        if direct_uid in (data.get("candidates") or []):
+            until = int(data.get("start_ts") or sr.utc_now()) + 27 * 3600
+            cd = COOLDOWNS.setdefault(activity, {})
+            cd[direct_uid] = max(cd.get(direct_uid, 0), until)
+            await persist_cooldowns()
+    for uid in sr.unique([*bumped, *departed]):
+        # A player who leaves or is bumped must not retain this event's check mark or cooldown.
+        activity = str(data.get("activity") or "")
+        other_events = any(d is not data and not d.get("cancelled") and d.get("activity") == activity
+                           and uid in (d.get("players") or []) for d in SCHEDULES.values())
+        if not other_events:
+            _ensure_checked(activity).discard(uid)
+            until = int(data.get("start_ts") or 0) + 27 * 3600
+            cooldown = COOLDOWNS.get(activity, {})
+            if cooldown.get(uid) == until:
+                cooldown.pop(uid, None)
+            await persist_checked()
+            await persist_cooldowns()
+            await _post_activity_board(activity)
+        if uid not in bumped:
+            continue
+        try:
+            member = await _get_guild_member(guild, uid)
+            if member:
+                dm = await member.create_dm()
+                await dm.send(f"A higher-priority queued player confirmed **{activity}**. You're now on backup.")
+        except Exception:
+            pass
+
+
+async def _dm_sherpa_promotions(guild, data, moved):
+    for uid in moved:
+        try:
+            member = await _get_guild_member(guild, uid)
+            if member:
+                dm = await member.create_dm()
+                await dm.send(f"You've moved from Sherpa Backup into the Sherpa roster for **{data['activity']}** at {data.get('when_text')}.")
+        except Exception:
+            pass
+
 
 async def _dm_promoted_users(guild: Optional[discord.Guild], moved: List[int], data: Dict[str, object]):
     if not moved:
@@ -5553,7 +5734,8 @@ async def _dm_promoted_users(guild: Optional[discord.Guild], moved: List[int], d
 
 async def _update_schedule_message(guild: discord.Guild, message_id: int):
     data = SCHEDULES.get(message_id)
-    if not data: return
+    if not data or data.get("cancelled"): return
+    message_id = int(data.get("message_id") or message_id)
     ch_id = int(data.get("channel_id")) if data.get("channel_id") else None  # type: ignore
     if not ch_id: return
     try:
@@ -5572,9 +5754,44 @@ async def _scheduler_loop():
     while not bot.is_closed():
         try:
             now = int(datetime.now(ZoneInfo("UTC") if ZoneInfo else None).timestamp())
+            seen_events = set()
             for mid, data in list(SCHEDULES.items()):
+                if id(data) in seen_events or data.get("cancelled"):
+                    continue
+                seen_events.add(id(data))
+                mid = int(data.get("message_id") or mid)
                 start_ts = data.get("start_ts")
                 if not start_ts: continue
+                if sr.is_schedule(data):
+                    # A schedule opens only before start, and only after backups
+                    # have been promoted in strict queue/FIFO priority order.
+                    if not data.get("signups_open") and start_ts - 7200 <= now < start_ts:
+                        moved = sr.fill_players(data)
+                        guild = bot.get_guild(int(data["guild_id"])) if data.get("guild_id") else None
+                        if moved:
+                            await _schedule_roster_effects(guild, data, moved)
+                            if guild:
+                                await _update_schedule_message(guild, mid)
+                        if len(data["players"]) < sr.player_slots(data):
+                            data["signups_open"] = True
+                            event_link = None
+                            try:
+                                ch = bot.get_channel(int(data["channel_id"])) or await bot.fetch_channel(int(data["channel_id"]))
+                                if ch:
+                                    msg = await ch.fetch_message(mid)
+                                    event_link = msg.jump_url
+                                    await msg.add_reaction("✅")
+                            except Exception:
+                                pass
+                            if LFG_CHAT_CHANNEL_ID:
+                                await _send_to_channel_id(LFG_CHAT_CHANNEL_ID, content=(
+                                    f"@everyone 📣 Slots open for **{data['activity']}** at {data.get('when_text')}! "
+                                    + (f"Join: {event_link}" if event_link else f"Head to <#{int(data['channel_id'])}>.")
+                                ))
+                    label = sr.due_reminder(data, now)
+                    if label:
+                        await _send_reminders(data, label)
+                    continue
                 cap = int(data.get("capacity", 0))
                 if str(data.get("type")) == "sherpa_only":
                     player_slots = cap
@@ -5678,7 +5895,7 @@ async def _send_reminders(data: Dict[str, object], label: str):
 
     async def dm(uid: int):
         try:
-            member = guild.get_member(uid)
+            member = await _get_guild_member(guild, uid)
             if not member: return False
             d = await member.create_dm()
             await d.send(msg)
@@ -5689,9 +5906,12 @@ async def _send_reminders(data: Dict[str, object], label: str):
             return False
 
     sent_p = 0; sent_s = 0
-    for uid in participants:
-        if await dm(uid): sent_p += 1
-    for uid in sherpas:
+    # A leader may also occur in legacy player data; send exactly once.
+    unique_players = sr.unique(participants)
+    unique_sherpas = sr.unique(sherpas)
+    for uid in unique_players:
+        if uid not in unique_sherpas and await dm(uid): sent_p += 1
+    for uid in unique_sherpas:
         if await dm(uid): sent_s += 1
     try: print(f"Reminders sent ({label}): players={sent_p}, sherpas={sent_s}")
     except Exception: pass
@@ -5729,6 +5949,8 @@ async def on_message_delete(message: discord.Message):
         data = SCHEDULES.get(message.id)
         if not data:
             return
+        if data.get("message_id") and int(data["message_id"]) != message.id:
+            return
         # If this event was explicitly cancelled, do not auto-restore
         try:
             if data.get("cancelled"):
@@ -5754,7 +5976,10 @@ async def on_message_delete(message: discord.Message):
                 except Exception:
                     pass
         else:
-            for emoji in ("📝", "🔁", "❌"):
+            emojis = ["📝", "🔁", "❌"]
+            if data.get("signups_open"):
+                emojis.append("✅")
+            for emoji in emojis:
                 try:
                     await new_msg.add_reaction(emoji)
                 except Exception:
@@ -5762,6 +5987,7 @@ async def on_message_delete(message: discord.Message):
 
         # Update schedule mapping to include the new message id while preserving the old for DM callbacks
         new_mid = int(new_msg.id)
+        data["message_id"] = new_mid
         SCHEDULES[new_mid] = data
         # Also keep old key mapped to the same data so existing DM views continue to work
         SCHEDULES[message.id] = data
@@ -5804,10 +6030,10 @@ async def on_message_delete(message: discord.Message):
 @schedule_host_only()
 @app_commands.describe(
     activity="Activity name",
-    datetime_str="Date and time (MM-DD HH:MM, 24h)",
+    datetime_str="Future date/time (MM-DD HH:MM or YYYY-MM-DD HH:MM, 24h)",
     timezone="Timezone (dropdown)",
     difficulty="Difficulty (raids/dungeons only)",
-    reserved_sherpas="Sherpa slot count. Raid of 6 with 4 sherpas leaves 2 players. Default 2.",
+    reserved_sherpas="Total Sherpa slots including the leader; minimum 1, default 2.",
     sherpas="Mention Sherpas to pre-slot. A number like 4 means 4 Sherpa slots, not 4 players.",
     participants="Mention players to pre-slot (optional)",
 )
@@ -5869,19 +6095,10 @@ async def schedule_cmd(
         skipped_checked = sum(1 for uid in q if int(uid) in checked_queue)
         candidates = _queue_members_needing_prompt(act)
 
-        # Parse datetime_str (MM-DD HH:MM) with current year
-        try:
-            date_part, time_part = datetime_str.strip().split()
-            year = datetime.now().year
-            date_full = f"{year}-{date_part}"
-        except Exception:
-            await interaction.followup.send("Invalid datetime format. Use MM-DD HH:MM.", ephemeral=True); return
-
-        start_ts = _parse_date_time_to_epoch(date_full, time_part, tz_name=timezone)
-        # If time parsing fails, cancel scheduling rather than posting with TBD
-        if not start_ts:
+        start_ts = sr.parse_schedule_time(datetime_str, timezone)
+        if start_ts is None:
             await interaction.followup.send(
-                "Could not parse the date/time. Scheduling canceled. Use MM-DD HH:MM (24h).",
+                "Choose a valid future date and local time (MM-DD HH:MM or YYYY-MM-DD HH:MM, 24h).",
                 ephemeral=True,
             )
             return
@@ -5899,55 +6116,19 @@ async def schedule_cmd(
         participant_ids = _parse_user_ids(participants or "", guild) if participants else []
 
         promoter_id = interaction.user.id
-        promoter_member = None
-        try:
-            if isinstance(interaction.user, discord.Member):
-                promoter_member = interaction.user
-            elif guild:
-                promoter_member = guild.get_member(promoter_id)
-        except Exception:
-            promoter_member = None
-        # Sherpa hosts belong in Sherpa slots, not the player list.
-        if (
-            promoter_member
-            and reserved > 0
-            and (_is_sherpa(promoter_member) or _is_sherpa_assistant(promoter_member))
-        ):
-            sherpa_ids.add(int(promoter_id))
-        elif promoter_id not in participant_ids:
-            participant_ids.insert(0, promoter_id)
-
-        # Pre-slotted sherpas must actually consume reserved slots (and shrink player slots).
-        reserved = max(int(reserved), len(set(int(x) for x in sherpa_ids)))
-        reserved = max(0, min(int(reserved), cap))
-        open_sherpa_slots = max(0, int(reserved) - len(set(int(x) for x in sherpa_ids)))
-
-        # Build players/backups from non-sherpa participants only
-        # Sherpas are tracked separately in data["sherpas"] and do not appear in Players
-        player_slots = max(0, cap - reserved)
-        seen = set(); uniq_participants: List[int] = []
-        for uid in participant_ids:
-            if uid in sherpa_ids:
-                continue
-            if uid not in seen:
-                uniq_participants.append(uid); seen.add(uid)
-        # Reorder to prioritize queued users for participant slots while keeping promoter first
-        try:
-            queue_set = set(candidates)
-        except Exception:
-            queue_set = set()
-        if promoter_id in uniq_participants:
-            rest = [u for u in uniq_participants if u != promoter_id]
-            prioritized = [promoter_id]
-        else:
-            rest = list(uniq_participants)
-            prioritized = []
-        prioritized.extend([u for u in rest if u in queue_set])
-        prioritized.extend([u for u in rest if u not in queue_set])
-        uniq_participants = prioritized
+        # /schedule permission authorizes the creator to lead this event, regardless
+        # of whether the founder also has the Sherpa Discord role.
+        sherpa_ids.add(int(promoter_id))
+        if len(sherpa_ids) > cap:
+            await interaction.followup.send("Too many pre-slotted Sherpas for this fireteam.", ephemeral=True)
+            return
+        reserved = max(1, min(cap, max(int(reserved), len(sherpa_ids))))
+        open_sherpa_slots = reserved - len(sherpa_ids)
+        player_slots = cap - reserved
+        # Keep explicit pre-slots protected, ordered by the actual saved queue rank.
+        uniq_participants = sr.ordered({"candidates": candidates}, [u for u in participant_ids if u not in sherpa_ids])
         players_final = uniq_participants[:player_slots]
         backups_final = uniq_participants[player_slots:]
-
         data = {
             "guild_id": guild.id if guild else None,
             "activity": act,
@@ -5957,7 +6138,8 @@ async def schedule_cmd(
             "reserved_sherpas": reserved,
             "difficulty": selected_difficulty,
             "sherpas": sherpa_ids,
-            "sherpa_backup": set(),
+            "sherpa_backup": [],
+            "sherpa_leader_id": promoter_id,
             "candidates": candidates,
             "players": players_final,
             # Players pre-slotted at creation time are protected from queue bumping
@@ -5984,6 +6166,7 @@ async def schedule_cmd(
 
         mid = ev_msg.id
 
+        data["message_id"] = int(mid)
         SCHEDULES[mid] = data
         # Auto-mark queue users who were placed as participants by /schedule
         # only after the event exists.
@@ -6068,6 +6251,8 @@ async def schedule_cmd(
                     pass
                 alert = await _send_activity_embed(int(channel_id), act, sherpa_embed)
                 if alert:
+                    data["sherpa_alert_channel_id"] = str(alert.channel.id)
+                    data["sherpa_alert_message_id"] = str(alert.id)
                     try: await alert.add_reaction("✅")
                     except Exception: pass
                     try: await alert.add_reaction("🔁")
@@ -6749,53 +6934,30 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         alert_id = int(data.get("sherpa_alert_message_id")) if data.get("sherpa_alert_message_id") else None
         alert_ch = int(data.get("sherpa_alert_channel_id")) if data.get("sherpa_alert_channel_id") else None
         if alert_id and payload.message_id == alert_id and (alert_ch is None or payload.channel_id == alert_ch):
-            # Only allow ✅ and 🔁 on the Sherpa signup alert
-            if emoji_str in ("✅", "🔁"):
+            # Schedule alert membership is ordered, idempotent and separate from players.
+            if sr.is_schedule(data) and emoji_str in ("✅", "🔁"):
                 guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
-                if not guild: return
-                member = guild.get_member(payload.user_id)
-                if not member or not _is_sherpa_assistant(member):
+                if not guild or int(data.get("guild_id") or 0) != int(guild.id):
                     return
-                # Normalize to sets (defensive: avoids list/set mismatches and keeps counts correct)
-                reserved = int(data.get("reserved_sherpas", 0) or 0)
+                if data.get("cancelled") or sr.utc_now() >= int(data.get("start_ts") or 0):
+                    return
+                member = await _get_guild_member(guild, payload.user_id)
+                if not member or not (_is_sherpa(member) or _is_sherpa_assistant(member)):
+                    return
+                changed, placed = sr.claim_sherpa(data, member.id, wants_slot=(emoji_str == "✅"))
+                if not changed:
+                    return
+                await _update_schedule_message(guild, int(mid))
                 try:
-                    sherpas: Set[int] = set(int(x) for x in (data.get("sherpas") or []))  # type: ignore[arg-type]
+                    dm = await member.create_dm()
+                    if placed == "sherpas":
+                        await dm.send(content=f"You've claimed a Sherpa slot for **{data['activity']}** at {data['when_text']}.",
+                                      view=SherpaConfirmView(mid=int(mid), uid=member.id))
+                    else:
+                        await dm.send(content=f"You're now on Sherpa Backup for **{data['activity']}** at {data['when_text']}.")
                 except Exception:
-                    sherpas = set()
-                try:
-                    backup: Set[int] = set(int(x) for x in (data.get("sherpa_backup") or []))  # type: ignore[arg-type]
-                except Exception:
-                    backup = set()
-                if emoji_str == "✅":
-                    # Dedup across lists
-                    exists = _user_in_any_event_list(data, member.id)
-                    if exists in (None, "sherpas"):
-                        if len(sherpas) < reserved and member.id not in sherpas:
-                            sherpas.add(member.id)
-                        else:
-                            backup.add(member.id)
-                        data["sherpas"] = sherpas
-                        data["sherpa_backup"] = backup
-                    await _update_schedule_message(guild, int(mid))
-                    try:
-                        dm = await member.create_dm()
-                        when_text = data.get("when_text"); activity = data.get("activity")
-                        await dm.send(
-                            content=(
-                                f"You've claimed a Sherpa slot for **{activity}** at **{when_text}**.\n"
-                                "Tap **Confirm Sherpa** to lock your Sherpa slot."
-                            ),
-                            view=SherpaConfirmView(mid=int(mid), uid=member.id),
-                        )
-                    except Exception:
-                        pass
-                    return
-                elif emoji_str == "🔁":
-                    if _user_in_any_event_list(data, member.id) is None:
-                        backup.add(member.id)
-                        data["sherpa_backup"] = backup
-                        await _update_schedule_message(guild, int(mid))
-                    return
+                    pass
+                return
             else:
                 # Remove any non-whitelisted reactions on the Sherpa signup alert
                 try:
@@ -6941,6 +7103,26 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         except Exception:
             pass
 
+    # /schedule main roster uses the same priority rules as queue-confirmation DMs.
+    if sr.is_schedule(data) and emoji_str in ("📝", "🔁", "✅"):
+        guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
+        if not guild or int(data.get("guild_id") or 0) != int(guild.id):
+            return
+        if data.get("cancelled") or sr.utc_now() >= int(data.get("start_ts") or 0):
+            return
+        member = await _get_guild_member(guild, payload.user_id)
+        if not member or _is_sherpa(member) or _is_sherpa_assistant(member) or payload.user_id == sr.leader(data):
+            return
+        previous = sr.where(data, payload.user_id)
+        if previous and previous != "backups":
+            return
+        wants_player = emoji_str == "✅" and bool(data.get("signups_open"))
+        placed, moved, bumped = sr.add_player(data, payload.user_id, wants_player=wants_player)
+        await _schedule_roster_effects(guild, data, moved, bumped, direct_uid=payload.user_id)
+        if previous != placed or moved or bumped:
+            await _update_schedule_message(guild, int(payload.message_id))
+        return
+
     # 📝 on main event message → add as backup
     if emoji_str in ("📝", "🔁"):
         data = SCHEDULES.get(payload.message_id)
@@ -7026,6 +7208,28 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
 @bot.event
 async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    # Removing a signup reaction withdraws that Sherpa; promote the first backup
+    # when a confirmed slot is vacated. The leader remains until cancellation.
+    for mid, event in list(SCHEDULES.items()):
+        if not sr.is_schedule(event) or event.get("cancelled"):
+            continue
+        if int(event.get("sherpa_alert_message_id") or 0) != payload.message_id:
+            continue
+        if int(event.get("guild_id") or 0) != int(payload.guild_id or 0):
+            return
+        if int(event.get("sherpa_alert_channel_id") or 0) != payload.channel_id:
+            return
+        if sr.utc_now() >= int(event.get("start_ts") or 0):
+            return
+        where = sr.where(event, payload.user_id)
+        emoji = str(payload.emoji)
+        if (emoji == "✅" and where in ("sherpas", "sherpa_backup")) or (emoji == "🔁" and where == "sherpa_backup"):
+            changed, moved = sr.remove_sherpa(event, payload.user_id)
+            guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
+            if changed and guild:
+                await _dm_sherpa_promotions(guild, event, moved)
+                await _update_schedule_message(guild, int(mid))
+        return
     data = SCHEDULES.get(payload.message_id)
     if not data:
         return

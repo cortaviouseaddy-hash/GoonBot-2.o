@@ -19,7 +19,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile main.py presets_loader.py env_safety.py tikfinity_live.py activity_media.py
+        run: python -m py_compile main.py presets_loader.py env_safety.py tikfinity_live.py activity_media.py schedule_roster.py
 
       - name: Offline regression tests
         run: python -m unittest discover -v

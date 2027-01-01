@@ -75,7 +75,7 @@ class QueueRepairTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(m, "_render_event_embed", render), \
              patch.object(m, "_send_to_channel_id", AsyncMock(return_value=None)), \
              patch.object(m, "_resolve_activity", return_value=("Raid", [])), \
-             patch.object(m, "_parse_date_time_to_epoch", return_value=4102444800):
+             patch.object(m.sr, "parse_schedule_time", return_value=4102444800):
             await m.schedule_cmd.callback(interaction, "Raid", "01-03 12:00")
         data = render.await_args.args[2]
         self.assertEqual(data["promoter_id"], 101)
@@ -175,3 +175,4 @@ class QueueRepairTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
