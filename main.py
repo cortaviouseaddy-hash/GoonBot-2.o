@@ -26,6 +26,7 @@ from discord.ext import commands
 
 from env_safety import get_token, load_dotenv_file
 from tikfinity_live import start_tikfinity_monitor
+from tikfinity_relay import relay_enabled, load_live_relay
 from activity_media import find_activity_image, make_activity_card, is_managed_activity_attachment
 import schedule_roster as sr
 
@@ -2877,7 +2878,12 @@ async def on_ready():
                 print("List view registration failed:", e)
             except Exception:
                 pass
-    if not getattr(bot, "_tikfinity_task", None):
+    if relay_enabled():
+        if not getattr(bot, "_tikfinity_relay_initialized", False):
+            bot._tikfinity_relay = load_live_relay(bot, general_channel_id=GENERAL_CHANNEL_ID, data_dir=DATA_DIR)
+            bot._tikfinity_relay_initialized = True
+        # Relay mode never starts the legacy localhost/direct sender, including invalid config.
+    elif not getattr(bot, "_tikfinity_task", None):
         try:
             bot._tikfinity_task = start_tikfinity_monitor(  # type: ignore[attr-defined]
                 bot,
@@ -3010,6 +3016,13 @@ async def on_member_join(member: discord.Member):
 @bot.event
 async def on_message(message: discord.Message):
     try:
+        # Discord supplies webhook_id itself. Process authenticated relay frames
+        # before the ordinary bot-message filter, never as user commands.
+        if getattr(message, "webhook_id", None) is not None and relay_enabled():
+            live_relay = getattr(bot, "_tikfinity_relay", None)
+            if live_relay is not None:
+                await live_relay.handle(message)
+            return
         channel_id = getattr(message.channel, "id", None)
         if channel_id and int(channel_id) not in LIST_REPOST_IN_PROGRESS:
             if _list_should_bump_embed(int(channel_id), message):
