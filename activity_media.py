@@ -5,6 +5,7 @@ not a screenshot from a different activity. No network calls or API keys.
 """
 import hashlib
 import io
+import json
 import random
 import re
 import unicodedata
@@ -12,9 +13,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image, ImageDraw, ImageFont
-
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+CARD_DIR = ASSETS_DIR / "activity_cards"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 CARD_PREFIX = "goonbot-activity-"
 
@@ -37,7 +37,7 @@ def find_activity_image(activity: str, encounter: Optional[str] = None) -> Optio
     }
     key = aliases.get(key, key)
     files = sorted(
-        (p for p in ASSETS_DIR.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS),
+        (p for p in ASSETS_DIR.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.is_relative_to(CARD_DIR)),
         key=lambda p: str(p).lower(),
     )
     encounter_key = artwork_key(encounter or "")
@@ -58,10 +58,53 @@ def is_managed_activity_attachment(filename: str) -> bool:
     return any(p.name == name for p in ASSETS_DIR.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
 
 
+def _card_title(activity: str) -> str:
+    return " ".join(re.sub(r"[^A-Za-z0-9'’:/ .-]+", " ", activity or "").split()) or "Activity"
+
+
+def activity_card_filename(activity: str, category: str) -> str:
+    digest = hashlib.sha256(f"{category}:{_card_title(activity)}".encode()).hexdigest()
+    return f"{CARD_PREFIX}{digest[:12]}.png"
+
+
+def _canonical_preset_key(activity: str) -> str:
+    key = artwork_key(activity)
+    return {
+        "ghosts of the deep": "ghost of the deep",
+        "sundered doctrine": "sunder doctrine",
+        "vespers host": "vesper host",
+    }.get(key, key)
+
+
+@lru_cache(maxsize=1)
+def _preset_card_index() -> dict[str, list[tuple[str, str]]]:
+    """Match legacy/emoji-free queue keys to the checked-in preset asset."""
+    index = {}
+    try:
+        presets = json.loads((ASSETS_DIR.parent / "activities.json").read_text(encoding="utf-8"))
+        for category, activities in presets.items():
+            for activity in activities:
+                index.setdefault(_canonical_preset_key(activity), []).append((activity, category))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return index
+
+
+def find_bundled_activity_card(activity: str, category: str) -> Optional[Path]:
+    """Use pre-rendered cards for stock presets, without runtime font rendering."""
+    matches = _preset_card_index().get(_canonical_preset_key(activity), [])
+    preferred = [item for item in matches if item[1] == category] or matches
+    if len(preferred) == 1:
+        activity, category = preferred[0]
+    path = CARD_DIR / activity_card_filename(activity, category)
+    return path if path.is_file() else None
+
+
 @lru_cache(maxsize=64)
 def make_activity_card(activity: str, category: str) -> tuple[str, bytes]:
-    """An original branded fallback when the exact screenshot is unavailable."""
-    title = " ".join(re.sub(r"[^A-Za-z0-9'’:/ .-]+", " ", activity or "").split()) or "Activity"
+    """An original branded fallback for additional/custom activities."""
+    from PIL import Image, ImageDraw, ImageFont
+    title = _card_title(activity)
     category_label = {"raids": "RAID", "dungeons": "DUNGEON", "exotic_activities": "EXOTIC MISSION"}.get(category, "ACTIVITY")
     accent = {"raids": (241, 198, 89), "dungeons": (172, 132, 247), "exotic_activities": (100, 222, 226)}.get(category, (180, 160, 255))
     digest = hashlib.sha256(f"{category}:{title}".encode()).hexdigest()
@@ -106,4 +149,4 @@ def make_activity_card(activity: str, category: str) -> tuple[str, bytes]:
     draw.text((84, 354), "ACTIVITY CARD - NOT A GAME SCREENSHOT", fill=(172, 166, 197), font=small)
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
-    return f"{CARD_PREFIX}{digest[:12]}.png", output.getvalue()
+    return activity_card_filename(activity, category), output.getvalue()

@@ -27,7 +27,7 @@ from discord.ext import commands
 from env_safety import get_token, load_dotenv_file
 from tikfinity_live import start_tikfinity_monitor
 from tikfinity_relay import relay_enabled, load_live_relay
-from activity_media import find_activity_image, make_activity_card, is_managed_activity_attachment
+from activity_media import find_activity_image, find_bundled_activity_card, make_activity_card, is_managed_activity_attachment
 import schedule_roster as sr
 
 try:
@@ -1242,8 +1242,13 @@ def _apply_activity_image(embed: discord.Embed, activity: str, *, encounter: Opt
         if img:
             file = discord.File(str(img), filename=img.name)
         else:
-            filename, payload = make_activity_card(activity, _category_for_activity(activity) or "")
-            file = discord.File(io.BytesIO(payload), filename=filename)
+            category = _category_for_activity(activity) or ""
+            bundled = find_bundled_activity_card(activity, category)
+            if bundled:
+                file = discord.File(str(bundled), filename=bundled.name)
+            else:
+                filename, payload = make_activity_card(activity, category)
+                file = discord.File(io.BytesIO(payload), filename=filename)
         embed.set_image(url=f"attachment://{file.filename}")
     except Exception as e:
         if file:
