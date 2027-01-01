@@ -8,7 +8,7 @@ import discord
 from PIL import Image
 
 import main as m
-from activity_media import find_activity_image, make_activity_card
+from activity_media import find_activity_image, find_bundled_activity_card, make_activity_card
 
 
 class ActivityMapping(unittest.TestCase):
@@ -38,6 +38,41 @@ class ActivityMapping(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(find_activity_image(name))
         self.assertEqual(find_activity_image("Vault of Glass", "Root of Nightmares").name, "vault_of_glass.jpg")
+
+    def test_bundled_fallbacks_work_without_runtime_drawing(self):
+        # The Render host must not need FreeType, fonts, or Pillow image drawing
+        # for any built-in activity. Every missing screenshot has a stock PNG.
+        count = 0
+        with patch.object(m, "make_activity_card", side_effect=RuntimeError("No runtime font renderer")):
+            for category, activities in m.PRESETS.items():
+                for activity in activities:
+                    if find_activity_image(activity) is not None:
+                        continue
+                    count += 1
+                    with self.subTest(activity=activity):
+                        bundled = find_bundled_activity_card(activity, category)
+                        self.assertIsNotNone(bundled)
+                        embed, attachment = m._apply_activity_image(discord.Embed(title=activity), activity)
+                        try:
+                            self.assertEqual(attachment.filename, bundled.name)
+                            self.assertEqual(embed.image.url, f"attachment://{bundled.name}")
+                            with Image.open(io.BytesIO(attachment.fp.read())) as image:
+                                self.assertEqual(image.size, (800, 450))
+                                image.verify()
+                        finally:
+                            attachment.close()
+        self.assertGreater(count, 0)
+
+    def test_legacy_activity_names_resolve_bundled_cards(self):
+        for name in ("Vesper's Host", "VESPER HOST", "Duality", "prophecy", "Ghosts of the Deep", "Sundered Doctrine"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(find_bundled_activity_card(name, ""))
+                with patch.object(m, "make_activity_card", side_effect=RuntimeError("No runtime drawing")):
+                    embed, attachment = m._apply_activity_image(discord.Embed(title=name), name)
+                    try:
+                        self.assertEqual(embed.image.url, f"attachment://{attachment.filename}")
+                    finally:
+                        attachment.close()
 
     def test_all_presets_have_valid_art_or_labeled_fallback(self):
         for category, activities in m.PRESETS.items():
